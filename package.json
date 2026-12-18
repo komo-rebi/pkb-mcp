@@ -1,0 +1,23 @@
+{
+  "name": "pkb-mcp",
+  "version": "0.1.0",
+  "description": "个人知识库 MCP 服务：新建项目 + 关键词检索（PRD-2026-001）",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "tsc",
+    "dev": "node --experimental-strip-types src/main.ts",
+    "start": "node dist/main.js",
+    "test": "node --test --experimental-strip-types"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}
