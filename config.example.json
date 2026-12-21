@@ -1,5 +1,6 @@
 {
   "port": 8642,
   "token": "<生成一个随机长字符串填在这里>",
-  "projectsDir": "D:\\知识库\\本地知识库\\01_Projects"
+  "projectsDir": "D:\\知识库\\本地知识库\\01_Projects",
+  "metaDir": "D:\\知识库\\本地知识库\\99_Meta"
 }

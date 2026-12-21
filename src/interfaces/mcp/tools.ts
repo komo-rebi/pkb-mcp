@@ -2,36 +2,68 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CreateProjectUseCase } from '../../application/create-project.ts';
 import type { SearchProjectsUseCase } from '../../application/search-projects.ts';
+import type { GetProjectUseCase } from '../../application/get-project.ts';
 import { logToolCall } from '../../infra/logger.ts';
 
 export interface ToolDeps {
   create: CreateProjectUseCase;
   search: SearchProjectsUseCase;
+  get: GetProjectUseCase;
+}
+
+/** 入参清洗：仅保留值为字符串或字符串数组的键（sections 映射式入参，F-001）。 */
+function sanitizeSections(raw: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (raw === null || typeof raw !== 'object') {
+    return out;
+  }
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'string' || Array.isArray(value)) {
+      out[key] = value;
+    }
+  }
+  return out;
 }
 
 /**
- * MCP 工具注册（F-001/F-002）：协议翻译层，只做入参转递、结果/文案包装，无业务判断。
- * 业务文案（成功摘要、E-01~E-07、E-02 已存在信息）由应用层结果驱动。
+ * MCP 工具注册（F-001/F-002/F-003）：协议翻译层，只做入参转递、结果/文案包装，无业务判断。
+ * 业务文案（成功摘要、E-07~E-13、重名信息）由应用层结果驱动。
  */
 export function registerTools(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     'create_project',
     {
-      title: '新建项目',
+      title: '创建项目笔记',
       description:
         '在个人知识库 01_Projects/ 创建项目笔记（Obsidian Markdown，含项目名称/创建时间/描述）。项目名称全局唯一，重复创建会被拒绝。',
       inputSchema: {
         name: z.string().describe('项目名称（必填，≤100 字符，不含 \\ / : * ? " < > |）'),
-        description: z.string().describe('项目描述（必填，可为多行）'),
+        sections: z
+          .record(z.string(), z.union([z.string(), z.array(z.string())]))
+          .describe(
+            '项目描述段落（映射式：键=段落名，值=文本或字符串列表；段落名须与当前生效模板匹配，六段模板=项目背景/项目长期目标/项目近期情况(列表)/备注说明/工作目录/关联项目文档；至少一段有内容，未提供的段落留空）',
+          ),
       },
     },
     async (args) => {
       const start = Date.now();
       const name = typeof args.name === 'string' ? args.name : '';
-      const description = typeof args.description === 'string' ? args.description : '';
-      const result = await deps.create.execute(name, description);
+      const sections = sanitizeSections(args.sections);
+      const result = await deps.create.execute(name, sections);
       if (result.ok) {
-        logToolCall('create_project', `成功 name="${result.project.name.value}"`, Date.now() - start);
+        const summary = result.project.sections
+          .filter((s) => s.hasValue())
+          .map((s) => `${s.name}(${s.type==='list'?'列表':'文本'})`)
+          .join('、');
+        logToolCall(
+          'create_project',
+          `成功 name="${result.project.name.value}" 段落=[${summary}]`,
+          Date.now() - start,
+        );
+        const sectionLines = result.project.sections.map((s) => {
+          const mark = s.hasValue() ? '' : '（空）';
+          return `- ${s.name}${mark}：${s.asText().replace(/\r?\n/g, ' / ') || '—'}`;
+        });
         return {
           content: [
             {
@@ -41,13 +73,14 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
                 `- 文件路径：${result.location}`,
                 `- 项目名称：${result.project.name.value}`,
                 `- 创建时间：${result.project.createdAt.full()}`,
-                `- 项目描述：${result.project.description.value}`,
+                '段落落盘情况：',
+                ...sectionLines,
               ].join('\n'),
             },
           ],
         };
       }
-      if (result.code === 'DUPLICATE_NAME') {
+      if (result.code === 'DUPLICATE_NAME' && 'existing' in result) {
         logToolCall('create_project', `拒绝（重名）name="${name.trim()}"`, Date.now() - start);
         return {
           isError: true,
@@ -78,24 +111,28 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     'search_projects',
     {
-      title: '检索项目',
+      title: '按关键词检索个人知识库项目',
       description:
-        '按关键词检索个人知识库项目，匹配范围=项目名称+项目描述（子串包含，英文不区分大小写），返回命中项目列表（名称/创建时间/描述/文件路径），按创建时间从新到旧排列。',
+        '按关键词检索个人知识库项目，匹配范围=项目名称+项目描述+各段落内容（含列表段，子串包含，英文不区分大小写），返回命中项目列表（名称/创建时间/描述/文件路径），按创建时间从新到旧排列。',
       inputSchema: {
         keyword: z.string().describe('检索关键词（必填，非空）'),
+        date_from: z.string().optional().describe('创建时间区间起点（可选，YYYY-MM-DD，含当天）'),
+        date_to: z.string().optional().describe('创建时间区间终点（可选，YYYY-MM-DD，含当天）'),
       },
     },
     async (args) => {
       const start = Date.now();
       const keyword = typeof args.keyword === 'string' ? args.keyword : '';
-      const result = await deps.search.execute(keyword);
+      const from = typeof args.date_from === 'string' ? args.date_from : undefined;
+      const to = typeof args.date_to === 'string' ? args.date_to : undefined;
+      const result = await deps.search.execute(keyword, from, to);
       if (!result.ok) {
-        logToolCall('search_projects', '拒绝（关键词为空）', Date.now() - start);
+        logToolCall('search_projects', `拒绝（${result.code}）`, Date.now() - start);
         return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
       }
       logToolCall(
         'search_projects',
-        `keyword="${keyword.trim()}" 命中=${result.hits.length}`,
+        `keyword="${keyword.trim()}" range=[${from ?? ''}~${to ?? ''}] 命中=${result.hits.length}`,
         Date.now() - start,
       );
       if (result.hits.length === 0) {
@@ -106,11 +143,62 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
         lines.push(
           `${i + 1}. ${hit.name}`,
           `   创建时间：${hit.createdAt}`,
-          `   描述：${hit.description}`,
           `   文件路径：${hit.location}`,
         );
+        for (const sec of hit.sections) {
+          if (sec.content !== '') {
+            lines.push(`   ${sec.name}：${sec.content}`);
+          }
+        }
+        if (hit.legacyText !== '') {
+          lines.push(`   描述（旧格式正文）：${hit.legacyText}`);
+        }
       }
       return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
+    },
+  );
+
+  server.registerTool(
+    'get_project',
+    {
+      title: '获取单个项目详情',
+      description:
+        '按项目名称获取单个项目详情：元信息（名称/创建时间/文件路径）+ 各段落结构化内容（按当前生效模板补齐，缺失段标注为空；V1 旧格式文件的自由文本在 legacyText 字段）。名称解析宽容口径：trim 后英文不区分大小写。',
+      inputSchema: {
+        name: z.string().describe('项目名称（必填）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const result = await deps.get.execute(name);
+      if (!result.ok) {
+        logToolCall('get_project', `未命中 name="${name.trim()}"`, Date.now() - start);
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall('get_project', `命中 name="${result.name}"`, Date.now() - start);
+      const sectionLines = result.sections.map((s) => {
+        const toText = (c: string | readonly string[]): string =>
+          typeof c === 'string' ? c : c.map((it) => `- ${it}`).join('\n   ');
+        const isEmpty = typeof s.content === 'string' ? s.content.trim() === '' : s.content.length === 0;
+        const mark = isEmpty ? '（空）' : '';
+        return `## ${s.name}${mark}\n   ${toText(s.content) || '—'}`;
+      });
+      const textLines = [
+        '项目详情：',
+        `- 项目名称：${result.name}`,
+        `- 创建时间：${result.createdAt}`,
+        `- 文件路径：${result.location}`,
+        '',
+        ...sectionLines,
+      ];
+      if (result.legacyText.trim() !== '') {
+        textLines.push('', `旧格式自由文本（legacyText）：${result.legacyText}`);
+      }
+      if (result.degraded) {
+        textLines.push('', `提示：${result.degraded}`);
+      }
+      return { content: [{ type: 'text' as const, text: textLines.join('\n') }] };
     },
   );
 }

@@ -1,7 +1,7 @@
 {
   "name": "pkb-mcp",
-  "version": "0.1.0",
-  "description": "个人知识库 MCP 服务：新建项目 + 关键词检索（PRD-2026-001）",
+  "version": "0.2.0",
+  "description": "个人知识库 MCP 服务：新建项目 + 关键词检索（PRD-2026-001/002）",
   "type": "module",
   "private": true,
   "scripts": {

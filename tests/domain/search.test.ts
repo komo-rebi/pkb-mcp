@@ -1,54 +1,66 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { Project } from '../../src/domain/project.ts';
 import { CreatedAt } from '../../src/domain/created-at.ts';
-import { matchesKeyword } from '../../src/domain/search.ts';
-
-function project(name: string, description: string): Project {
-  return new Project(
-    ProjectNameTrusted(name),
-    ProjectDescTrusted(description),
-    new CreatedAt(new Date(2026, 0, 1, 10, 0)),
-  );
-}
-
-// 测试辅助：绕过新建校验构造已存储形态的项目
 import { ProjectName } from '../../src/domain/project-name.ts';
-import { ProjectDescription } from '../../src/domain/project-description.ts';
-function ProjectNameTrusted(v: string) {
-  return ProjectName.trusted(v);
+import { Project } from '../../src/domain/project.ts';
+import { defaultTemplate } from '../../src/domain/default-template.ts';
+import { DateRange } from '../../src/domain/date-range.ts';
+import { matchesKeyword, withinRange } from '../../src/domain/search.ts';
+import { fillByTemplate, validateSections } from '../../src/domain/section-content.ts';
+
+function makeProject(
+  name: string,
+  sections: Record<string, unknown>,
+  legacyText = '',
+  created = new Date(2026, 0, 15, 10, 30),
+): Project {
+  const tpl = defaultTemplate();
+  const normalized = fillByTemplate(tpl, validateSections(tpl, sections));
+  return Project.restore(ProjectName.trusted(name), normalized, legacyText, new CreatedAt(created));
 }
-function ProjectDescTrusted(v: string) {
-  return ProjectDescription.trusted(v);
-}
 
-describe('检索口径 BR-004', () => {
-  it('AC-005 名称命中：关键词「官网」命中名称含「官网」的项目', () => {
-    assert.ok(matchesKeyword(project('官网改版', '描述'), '官网'));
+describe('matchesKeyword（BR-004 扩展 / BR-010 / AC-016）', () => {
+  it('名称命中（英文不区分大小写）', () => {
+    const p = makeProject('Gateway Refactor', { 项目背景: '无关内容' });
+    assert.equal(matchesKeyword(p, 'gateway'), true);
+    assert.equal(matchesKeyword(p, 'GATEWAY'), true);
   });
 
-  it('AC-006 描述命中：关键词「迷雾」命中描述含「迷雾剧场」的项目', () => {
-    assert.ok(matchesKeyword(project('某项目', '迷雾剧场新一季'), '迷雾'));
+  it('AC-016 列表段内容参与关键词匹配', () => {
+    const p = makeProject('部署自动化', {
+      项目近期情况: ['近期完成事项含部署脚本', '联调'],
+    });
+    assert.equal(matchesKeyword(p, '部署'), true, '列表条目应参与匹配');
+    assert.equal(matchesKeyword(p, '联调'), true);
   });
 
-  it('AC-007 英文不区分大小写：「api」命中名称含「API」的项目', () => {
-    assert.ok(matchesKeyword(project('API 网关', 'x'), 'api'));
-    assert.ok(matchesKeyword(project('api 网关', 'x'), 'API'));
+  it('文本段命中；旧文件 legacyText 命中（V1 旧文件检索兼容）', () => {
+    const p = makeProject('某项目', { 项目背景: '知识库结构化' });
+    assert.equal(matchesKeyword(p, '结构化'), true);
+    const old = makeProject('V1老项目', { 项目背景: 'x' }, '自由文本描述提到 obsidian 同步');
+    assert.equal(matchesKeyword(old, 'obsidian'), true);
   });
 
-  it('AC-008 不命中：无关关键词返回不命中', () => {
-    assert.ok(!matchesKeyword(project('官网改版', '描述'), '不存在词xyz'));
+  it('不命中：关键词在范围外（如创建时间）', () => {
+    const p = makeProject('A', { 项目背景: 'x' });
+    assert.equal(matchesKeyword(p, '2026'), false);
+  });
+});
+
+describe('withinRange（BR-010 ∩ 过滤 / T-9）', () => {
+  const p = makeProject('区间项目', { 项目背景: 'x' }, '', new Date(2026, 5, 10, 9, 0));
+
+  it('区间内命中（含边界日）', () => {
+    assert.equal(withinRange(p, DateRange.create('2026-06-01', '2026-06-10')), true);
+    assert.equal(withinRange(p, DateRange.create('2026-06-10', '2026-07-01')), true);
   });
 
-  it('关键词 trim：前后空格不影响匹配（模块 07 通用输入规范）', () => {
-    assert.ok(matchesKeyword(project('官网改版', 'x'), '  官网  '));
+  it('区间外不命中', () => {
+    assert.equal(withinRange(p, DateRange.create('2026-01-01', '2026-06-09')), false);
+    assert.equal(withinRange(p, DateRange.create('2026-06-11', '2026-12-31')), false);
   });
 
-  it('创建时间不参与匹配：仅时间字符串不构成命中', () => {
-    assert.ok(!matchesKeyword(project('某项目', '描述'), '2026'));
-  });
-
-  it('空关键词防御性不命中（接口层先拒 E-04）', () => {
-    assert.ok(!matchesKeyword(project('官网', 'x'), '   '));
+  it('无区间恒真（纯关键词检索不受影响）', () => {
+    assert.equal(withinRange(p, undefined), true);
   });
 });

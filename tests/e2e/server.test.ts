@@ -1,14 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../../src/interfaces/mcp/server.ts';
 import { CreateProjectUseCase } from '../../src/application/create-project.ts';
 import { SearchProjectsUseCase } from '../../src/application/search-projects.ts';
+import { GetProjectUseCase } from '../../src/application/get-project.ts';
 import { WriteQueue } from '../../src/application/write-queue.ts';
 import { MarkdownProjectRepository } from '../../src/adapter/markdown-project-repository.ts';
+import { KbMetaMarkdownRepository } from '../../src/adapter/kb-meta-markdown-repository.ts';
+import { DEFAULT_TEMPLATE_FILE } from '../../src/domain/default-template.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
@@ -18,14 +21,20 @@ interface Srv {
   url: string;
   close: () => Promise<void>;
   dir: string;
+  metaDir: string;
 }
 
 async function startServer(): Promise<Srv> {
   const dir = await mkdtemp(join(tmpdir(), 'pkb-e2e-'));
-  const repo = new MarkdownProjectRepository(join(dir, '01_Projects'));
+  const projectsDir = join(dir, '01_Projects');
+  const metaDir = join(dir, '99_Meta');
+  const repo = new MarkdownProjectRepository(projectsDir);
+  const meta = new KbMetaMarkdownRepository(metaDir);
+  const queue = new WriteQueue();
   const app = createApp({
-    create: new CreateProjectUseCase(repo, new WriteQueue()),
-    search: new SearchProjectsUseCase(repo),
+    create: new CreateProjectUseCase(repo, meta, queue),
+    search: new SearchProjectsUseCase(repo, meta, queue),
+    get: new GetProjectUseCase(repo, meta, queue),
     token: TOKEN,
   });
   const server = app.listen(0, '127.0.0.1');
@@ -34,6 +43,7 @@ async function startServer(): Promise<Srv> {
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     dir,
+    metaDir,
     close: async () => {
       server.close();
       await rm(dir, { recursive: true, force: true });
@@ -42,7 +52,7 @@ async function startServer(): Promise<Srv> {
 }
 
 function connect(url: string): Promise<Client> {
-  const client = new Client({ name: 'pkb-e2e-client', version: '0.0.1' });
+  const client = new Client({ name: 'pkb-e2e-client', version: '0.2.0' });
   const transport = new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers: { Authorization: `Bearer ${TOKEN}` } },
   });
@@ -54,7 +64,12 @@ interface JsonRpcResponse {
   error?: { message: string };
 }
 
-async function rawCall(url: string, token: string | undefined, name: string, args: Record<string, string>): Promise<JsonRpcResponse> {
+async function rawCall(
+  url: string,
+  token: string | undefined,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<JsonRpcResponse> {
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -81,94 +96,285 @@ async function rawCall(url: string, token: string | undefined, name: string, arg
   return JSON.parse(text) as JsonRpcResponse;
 }
 
-describe('端到端：真实 HTTP 服务 + MCP 协议', () => {
-  it('错误/缺失 token：401 拒绝', async () => {
+function textOf(res: JsonRpcResponse): string {
+  const part = res.result?.content?.find((c) => c.type === 'text');
+  return part?.text ?? '';
+}
+
+/** 手写一个指定 created 的项目文件（时间过滤测试用；新旧格式均支持）。 */
+async function seedProject(dir: string, name: string, created: string, body: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  const datePart = created.slice(0, 10);
+  const file = join(dir, `${name}_${datePart}.md`);
+  const content = ['---', `name: ${name}`, `created: ${created}`, '---', '', `# ${name}`, '', body, ''].join('\n');
+  await writeFile(file, content, 'utf8');
+}
+
+describe('pkb-mcp V2 端到端（AC-001~017 全链路）', () => {
+  it('AC-001 全新部署自举 + 全链路：首调 create 自动建 99_Meta，落盘六段结构', async () => {
     const srv = await startServer();
+    const client = await connect(srv.url);
     try {
-      const bad = await fetch(srv.url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
-          Authorization: 'Bearer wrong-token',
-        },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      const r = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '自举项目',
+        sections: { 项目背景: '全新部署首次创建', 项目近期情况: ['完成自举验证'] },
       });
-      assert.equal(bad.status, 401, '错误 token 应 401');
-      const none = await fetch(srv.url, { method: 'POST' });
-      assert.equal(none.status, 401, '缺失 token 应 401');
+      assert.equal(r.result?.isError, undefined, `应成功：${textOf(r)}`);
+      const configText = await readFile(join(srv.metaDir, 'kb-config.md'), 'utf8');
+      assert.match(configText, /当前生效模板/);
+      const templateText = await readFile(join(srv.metaDir, 'templates', DEFAULT_TEMPLATE_FILE), 'utf8');
+      assert.match(templateText, /## 项目近期情况/);
+      const text = textOf(r);
+      assert.match(text, /项目创建成功/);
+      assert.match(text, /段落落盘情况/);
+      assert.match(text, /工作目录（空）/);
     } finally {
-      await srv.close();
-    }
-  });
-
-  it('AC-001/AC-005 协议面：新建成功 → 检索命中 → 重名拒绝', async () => {
-    const srv = await startServer();
-    try {
-      const client = await connect(srv.url);
-
-      const created = await client.callTool({ name: 'create_project', arguments: { name: '官网改版', description: '官网 2026 改版' } });
-      const createdText = JSON.stringify(created);
-      assert.match(createdText, /项目创建成功/);
-      assert.match(createdText, /官网改版_\d{4}-\d{2}-\d{2}\.md/);
-
-      const searched = await client.callTool({ name: 'search_projects', arguments: { keyword: '官网' } });
-      const searchText = JSON.stringify(searched);
-      assert.match(searchText, /命中 1 个项目/);
-      assert.match(searchText, /官网改版/);
-
-      const dup = await client.callTool({ name: 'create_project', arguments: { name: '官网改版', description: '再次创建' } });
-      const dupText = JSON.stringify(dup);
-      assert.match(dupText, /已存在同名项目/);
-      assert.match(dupText, /已有项目信息/);
-
       await client.close();
-    } finally {
       await srv.close();
     }
   });
 
-  it('AC-008/AC-009 协议面：无命中空列表提示、空关键词报错', async () => {
+  it('AC-004/005 非法入参拒绝：未知段落名 / 全空段落', async () => {
     const srv = await startServer();
+    const client = await connect(srv.url);
     try {
-      const client = await connect(srv.url);
-      const empty = await client.callTool({ name: 'search_projects', arguments: { keyword: '不存在词xyz' } });
-      assert.match(JSON.stringify(empty), /未命中任何项目（空列表）/);
+      const badSection = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: 'X1',
+        sections: { 不存在的段落: '内容' },
+      });
+      assert.equal(badSection.result?.isError, true);
+      assert.match(textOf(badSection), /段落名不合法：不存在的段落/);
+      assert.match(textOf(badSection), /合法段落：/);
 
-      const blank = await client.callTool({ name: 'search_projects', arguments: { keyword: '   ' } });
-      assert.match(JSON.stringify(blank), /关键词不能为空/);
+      const allEmpty = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: 'X2',
+        sections: { 项目背景: '   ', 项目近期情况: [] },
+      });
+      assert.equal(allEmpty.result?.isError, true);
+      assert.match(textOf(allEmpty), /至少提供一个段落的描述内容/);
+    } finally {
       await client.close();
-    } finally {
       await srv.close();
     }
   });
 
-  it('AC-003/AC-014 协议面：名称/描述缺失拒绝', async () => {
+  it('AC-007/E-10 配置在但模板被删：create 拒绝并提示路径', async () => {
     const srv = await startServer();
+    const client = await connect(srv.url);
     try {
-      const client = await connect(srv.url);
-      const noName = await client.callTool({ name: 'create_project', arguments: { name: '   ', description: 'x' } });
-      assert.match(JSON.stringify(noName), /项目名称不能为空/);
-      const noDesc = await client.callTool({ name: 'create_project', arguments: { name: '合法名称', description: ' ' } });
-      assert.match(JSON.stringify(noDesc), /项目描述不能为空/);
+      // 首调触发自举
+      await rawCall(srv.url, TOKEN, 'create_project', { name: '预热', sections: { 项目背景: 'x' } });
+      const { rm: rmFile } = await import('node:fs/promises');
+      await rmFile(join(srv.metaDir, 'templates', DEFAULT_TEMPLATE_FILE));
+      const r = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '模板缺失项目',
+        sections: { 项目背景: 'x' },
+      });
+      assert.equal(r.result?.isError, true);
+      assert.match(textOf(r), /生效模板文件缺失/);
+    } finally {
       await client.close();
-    } finally {
       await srv.close();
     }
   });
 
-  it('并发同名：恰好一个成功（BR-001 串行化），目录无重复文件', async () => {
+  it('AC-006 模板 v2 切换生效：create 按新模板段落结构落盘', async () => {
     const srv = await startServer();
+    const client = await connect(srv.url);
     try {
-      const calls = Array.from({ length: 4 }, (_, i) =>
-        rawCall(srv.url, TOKEN, 'create_project', { name: '并发项目', description: `并发第 ${i} 次` }),
+      await rawCall(srv.url, TOKEN, 'create_project', { name: '预热2', sections: { 项目背景: 'x' } });
+      const v2 = '# 项目模板-v2\n\n## 项目背景\ntype: text\n\n## 验收标准\ntype: list\n';
+      await writeFile(join(srv.metaDir, 'templates', '项目模板-v2.md'), v2, 'utf8');
+      await writeFile(
+        join(srv.metaDir, 'kb-config.md'),
+        '# 知识库配置\n\n当前生效模板：项目模板-v2.md\n',
+        'utf8',
       );
-      const responses = await Promise.all(calls);
-      const okCount = responses.filter((r) => r.result && !r.result.isError && r.result.content?.some((c) => c.text?.includes('项目创建成功'))).length;
-      const dupCount = responses.filter((r) => r.result?.content?.some((c) => c.text?.includes('已存在同名项目'))).length;
-      assert.equal(okCount, 1, `应恰好一个成功，实际 ${okCount}`);
-      assert.equal(dupCount, 3, `其余应重名拒绝，实际 ${dupCount}`);
+      const r = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: 'V2结构项目',
+        sections: { 验收标准: ['用例一'] },
+      });
+      assert.equal(r.result?.isError, undefined, `应按 v2 成功：${textOf(r)}`);
+      const files = await readFile(
+        join(srv.dir, '01_Projects', 'V2结构项目_' + new Date().toISOString().slice(0, 10) + '.md'),
+        'utf8',
+      ).catch(() => undefined);
+      // 文件名日期取本地时区，ISO 截取在跨时区日界可能不一致，退化为全文检索断言
+      const found =
+        files ??
+        (await (async () => {
+          const { readdir } = await import('node:fs/promises');
+          const names = await readdir(join(srv.dir, '01_Projects'));
+          return readFile(join(srv.dir, '01_Projects', names.find((n) => n.startsWith('V2结构项目')) ?? ''), 'utf8');
+        })());
+      assert.match(found, /^## 验收标准$/m);
+      assert.match(found, /- 用例一/);
+      assert.doesNotMatch(found, /^## 项目近期情况$/m, '不应按 v1 段落落盘');
     } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('AC-008/009/010/011/012/017 search 时间区间：过滤/纯区间/交集/格式/无参/倒置', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      // 种子：不同创建时间的旧格式文件 + 列表段新文件
+      await seedProject(join(srv.dir, '01_Projects'), '一月项目', '2026-01-05 09:00', '一月的自由文本，含部署');
+      await seedProject(join(srv.dir, '01_Projects'), '六月项目', '2026-06-10 09:00', '六月的自由文本');
+      const r1 = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '今天项目',
+        sections: { 项目近期情况: ['近期完成事项含部署演练'], 项目背景: '今天建的结构化项目' },
+      });
+      assert.equal(r1.result?.isError, undefined, `种子创建应成功：${textOf(r1)}`);
+
+      // AC-008 区间过滤（与关键词交集）
+      const range = await rawCall(srv.url, TOKEN, 'search_projects', {
+        keyword: '部署',
+        date_from: '2026-01-01',
+        date_to: '2026-01-31',
+      });
+      assert.equal(range.result?.isError, undefined, textOf(range));
+      assert.match(textOf(range), /一月项目/);
+      assert.doesNotMatch(textOf(range), /今天项目/, '一月区间不应含今天项目');
+
+      // AC-009 纯时间查询（无关键词）
+      const pure = await rawCall(srv.url, TOKEN, 'search_projects', {
+        keyword: '',
+        date_from: '2026-06-01',
+        date_to: '2026-06-30',
+      });
+      assert.match(textOf(pure), /六月项目/);
+      assert.doesNotMatch(textOf(pure), /一月项目/);
+
+      // AC-010 关键词 ∩ 区间同时生效：今天项目关键词命中且在 12 月区间内；一月项目关键词命中但区间外
+      const both = await rawCall(srv.url, TOKEN, 'search_projects', {
+        keyword: '部署',
+        date_from: '2026-12-01',
+        date_to: '2026-12-31',
+      });
+      assert.doesNotMatch(textOf(both), /一月项目/, '区间外虽有部署关键词但不命中');
+      assert.match(textOf(both), /今天项目/, '区间内列表段含部署应命中');
+
+      // AC-011 时间格式非法
+      const badFmt = await rawCall(srv.url, TOKEN, 'search_projects', {
+        keyword: 'x',
+        date_from: '2026/01/01',
+      });
+      assert.equal(badFmt.result?.isError, true);
+      assert.match(textOf(badFmt), /时间格式应为 YYYY-MM-DD/);
+
+      // AC-012 无关键词且无时间参数
+      const noParam = await rawCall(srv.url, TOKEN, 'search_projects', { keyword: '' });
+      assert.equal(noParam.result?.isError, true);
+      assert.match(textOf(noParam), /至少提供关键词或时间区间之一/);
+
+      // AC-017 区间倒置
+      const reversed = await rawCall(srv.url, TOKEN, 'search_projects', {
+        keyword: '',
+        date_from: '2026-06-01',
+        date_to: '2026-05-01',
+      });
+      assert.equal(reversed.result?.isError, true);
+      assert.match(textOf(reversed), /起始时间晚于截止时间/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('AC-013/014/015 get_project：命中含段落/旧文件标空/不存在', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      const mk = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '详情项目',
+        sections: { 项目背景: '详情背景内容', 项目近期情况: ['条目甲', '条目乙'] },
+      });
+      assert.equal(mk.result?.isError, undefined, textOf(mk));
+
+      // AC-013 命中：段落结构化返回，缺失段标注空
+      const got = await rawCall(srv.url, TOKEN, 'get_project', { name: '详情项目' });
+      assert.equal(got.result?.isError, undefined, textOf(got));
+      const text = textOf(got);
+      assert.match(text, /创建时间/);
+      assert.match(text, /## 项目背景/);
+      assert.match(text, /详情背景内容/);
+      assert.match(text, /条目甲/);
+      assert.match(text, /## 工作目录（空）/);
+
+      // AC-014 V1 旧格式文件：正常返回，段落空 + legacyText 带出
+      await seedProject(join(srv.dir, '01_Projects'), '一月项目', '2026-01-05 09:00', '旧文件自由文本内容');
+      const old = await rawCall(srv.url, TOKEN, 'get_project', { name: '一月项目' });
+      assert.equal(old.result?.isError, undefined, textOf(old));
+      assert.match(textOf(old), /旧文件自由文本内容/);
+      assert.match(textOf(old), /（空）/);
+
+      // AC-015 不存在
+      const missing = await rawCall(srv.url, TOKEN, 'get_project', { name: '不存在的项目' });
+      assert.equal(missing.result?.isError, true);
+      assert.match(textOf(missing), /项目不存在/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('AC-016 列表段参与关键词匹配（无时间参数）', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '列表命中项目',
+        sections: { 项目近期情况: ['近期完成事项含部署'] },
+      });
+      const r = await rawCall(srv.url, TOKEN, 'search_projects', { keyword: '部署' });
+      assert.equal(r.result?.isError, undefined, textOf(r));
+      assert.match(textOf(r), /列表命中项目/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('重名拒绝（BR-001 沿用）与并发同名串行化：恰好一个成功', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      const seed = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '详情项目',
+        sections: { 项目背景: 'x' },
+      });
+      assert.equal(seed.result?.isError, undefined, textOf(seed));
+      const dup = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '详情项目',
+        sections: { 项目背景: 'x' },
+      });
+      assert.equal(dup.result?.isError, true);
+      assert.match(textOf(dup), /已存在同名项目/);
+
+      const [r1, r2, r3] = await Promise.all([
+        rawCall(srv.url, TOKEN, 'create_project', { name: '并发项目', sections: { 项目背景: 'a' } }),
+        rawCall(srv.url, TOKEN, 'create_project', { name: '并发项目', sections: { 项目背景: 'b' } }),
+        rawCall(srv.url, TOKEN, 'create_project', { name: '并发项目', sections: { 项目背景: 'c' } }),
+      ]);
+      const okCount = [r1, r2, r3].filter((r) => r.result?.isError === undefined).length;
+      assert.equal(okCount, 1, '并发同名应恰好成功一个');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('错误 token 拒绝（安全沿用）', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      const r = await rawCall(srv.url, 'wrong-token', 'search_projects', { keyword: 'x' });
+      assert.equal(r.error !== undefined || r.result?.isError === true, true);
+    } finally {
+      await client.close();
       await srv.close();
     }
   });

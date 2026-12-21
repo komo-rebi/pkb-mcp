@@ -2,9 +2,10 @@ import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promi
 import { join } from 'node:path';
 import { CreatedAt } from '../domain/created-at.ts';
 import { Project } from '../domain/project.ts';
-import { ProjectDescription } from '../domain/project-description.ts';
 import { ProjectName } from '../domain/project-name.ts';
+import { SectionContent } from '../domain/section-content.ts';
 import type { ProjectRepository, StoredProject } from '../domain/port/project-repository.ts';
+import type { SectionType } from '../domain/template.ts';
 
 const DATE_SUFFIX = /_(\d{4}-\d{2}-\d{2})$/;
 
@@ -12,6 +13,9 @@ const DATE_SUFFIX = /_(\d{4}-\d{2}-\d{2})$/;
  * Markdown 文件仓储（BR-002 命名 / BR-005 解析 / 原子写）。
  * 项目名称解析 = 文件名去 .md 后，末尾 _YYYY-MM-DD 后缀去掉；
  * 目录下全部 .md（含手动创建、无 frontmatter）均纳入检索与重名。
+ *
+ * V2 正文结构（T-1/T-2）：H1 名称 + `## 段落名` 分节（list 段为 "- " 行）；
+ * 节外非空文本归 legacyText；无分节的 V1 旧文件整段正文归 legacyText（AC-014）。
  */
 export class MarkdownProjectRepository implements ProjectRepository {
   private readonly dir: string;
@@ -72,8 +76,8 @@ export class MarkdownProjectRepository implements ProjectRepository {
         createdAt = CreatedAt.now();
       }
     }
-    const description = ProjectDescription.trusted(stripH1(body));
-    return new Project(ProjectName.trusted(name), description, createdAt);
+    const { sections, legacyText } = parseBodySections(stripH1(body));
+    return Project.restore(ProjectName.trusted(name), sections, legacyText, createdAt);
   }
 }
 
@@ -107,13 +111,58 @@ function splitFrontmatter(text: string): { front: { name?: string; created?: str
   return { front, body };
 }
 
-/** 描述取正文：剥掉首个 H1 行（那是项目名称，避免混入描述文本）。 */
+/** 剥掉首个 H1 行（那是项目名称，避免混入正文）。 */
 function stripH1(body: string): string {
   const lines = body.split(/\r?\n/);
   if (lines.length > 0 && /^#\s/.test(lines[0] ?? '')) {
     return lines.slice(1).join('\n').trim();
   }
   return body;
+}
+
+/**
+ * T-1/T-2 正文解析：按 `^## ` 分节；节内容首行以 "- " 开头 → list 段，否则 text 段；
+ * 节外非空文本归 legacyText。无分节的 V1 旧文件 → 段落空 + 整段归 legacyText。
+ */
+function parseBodySections(body: string): { sections: SectionContent[]; legacyText: string } {
+  const sections: SectionContent[] = [];
+  const legacyLines: string[] = [];
+  let current: { name: string; lines: string[] } | undefined;
+  for (const line of body.split(/\r?\n/)) {
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    if (heading && heading[1]) {
+      if (current) {
+        sections.push(toSection(current.name, current.lines));
+      }
+      current = { name: heading[1].trim(), lines: [] };
+    } else if (current) {
+      current.lines.push(line);
+    } else if (line.trim() !== '') {
+      legacyLines.push(line);
+    }
+  }
+  if (current) {
+    sections.push(toSection(current.name, current.lines));
+  }
+  return { sections, legacyText: legacyLines.join('\n').trim() };
+}
+
+function toSection(name: string, lines: string[]): SectionContent {
+  const trimmed = lines.join('\n').trim();
+  const listItems = lines
+    .map((l) => /^-\s+(.*)$/.exec(l.trim()))
+    .filter((m): m is RegExpExecArray => m !== null && m[1] !== undefined)
+    .map((m) => (m[1] as string).trim())
+    .filter((it) => it !== '');
+  // 判定口径（tech-design T-2）：内容可全部解析为 "- " 行 → list 段；否则 text 段
+  const nonEmptyLines = lines.filter((l) => l.trim() !== '');
+  const isList =
+    nonEmptyLines.length > 0 &&
+    nonEmptyLines.every((l) => /^-\s+/.test(l.trim()) && listItems.includes(l.trim().replace(/^-\s+/, '').trim()));
+  if (isList && listItems.length > 0) {
+    return new SectionContent(name, 'list', listItems);
+  }
+  return new SectionContent(name, 'text', trimmed);
 }
 
 function renderMarkdown(project: Project): string {
@@ -125,8 +174,24 @@ function renderMarkdown(project: Project): string {
     '',
     `# ${project.name.value}`,
     '',
-    project.description.value,
-    '',
   ];
+  for (const section of project.sections) {
+    lines.push(`## ${section.name}`, '');
+    if (section.type === 'list') {
+      // T-1：列表段落盘为 "- " 行（读回时凭行首 "- " 恢复 list 类型）
+      for (const item of section.content as readonly string[]) {
+        lines.push(`- ${item}`);
+      }
+      lines.push('');
+    } else {
+      const content = section.content as string;
+      if (content.trim() !== '') {
+        lines.push(content, '');
+      }
+    }
+  }
+  if (project.legacyText.trim() !== '') {
+    lines.push(project.legacyText, '');
+  }
   return lines.join('\n');
 }
