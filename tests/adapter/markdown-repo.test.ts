@@ -44,7 +44,7 @@ describe('MarkdownProjectRepository V2 结构化落盘/解析（T-1 / T-2 / BR-0
       });
       assert.ok(r.ok, `应成功：${r.ok ? '' : (r as { message: string }).message}`);
       const text = await readFile(r.location, 'utf8');
-      assert.match(text, /^---\r?\nname: 全段项目\r?\ncreated: \d{4}-\d{2}-\d{2} \d{2}:\d{2}\r?\n---/);
+      assert.match(text, /^---\r?\nname: 全段项目\r?\ncreated: \d{4}-\d{2}-\d{2} \d{2}:\d{2}\r?\ntemplate: \S+\r?\n---/, 'frontmatter 含模板声明（PRD-2026-004 AC-009）');
       for (const h of ['项目背景', '项目长期目标', '项目近期情况', '备注说明', '工作目录', '关联项目文档']) {
         assert.match(text, new RegExp(`^## ${h}$`, 'm'));
       }

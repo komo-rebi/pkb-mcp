@@ -3,12 +3,14 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CreateProjectUseCase } from '../../application/create-project.ts';
 import type { SearchProjectsUseCase } from '../../application/search-projects.ts';
 import type { GetProjectUseCase } from '../../application/get-project.ts';
+import type { UpdateProjectUseCase } from '../../application/update-project.ts';
 import { logToolCall } from '../../infra/logger.ts';
 
 export interface ToolDeps {
   create: CreateProjectUseCase;
   search: SearchProjectsUseCase;
   get: GetProjectUseCase;
+  update: UpdateProjectUseCase;
 }
 
 /** 入参清洗：仅保留值为字符串或字符串数组的键（sections 映射式入参，F-001）。 */
@@ -199,6 +201,63 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
         textLines.push('', `提示：${result.degraded}`);
       }
       return { content: [{ type: 'text' as const, text: textLines.join('\n') }] };
+    },
+  );
+
+  server.registerTool(
+    'update_project',
+    {
+      title: '更新项目笔记',
+      description:
+        '按项目名称更新单个项目笔记的段落（部分更新语义：只提交要改的段，未提及的段保持原样；段落传空值=显式清空该段）。段落名须与该项目声明模板匹配（无声明时按当前生效模板）；AI 写入知识库必须走本工具，禁止直接改文件。',
+      inputSchema: {
+        name: z.string().describe('项目名称（必填，须已存在）'),
+        sections: z
+          .record(z.string(), z.union([z.string(), z.array(z.string())]))
+          .describe(
+            '要更新的段落（映射式：键=段落名，值=文本或字符串列表；至少提交一段；段落传空字符串/空数组=清空该段；未提及的段保持不变）',
+          ),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const sections = sanitizeSections(args.sections);
+      const result = await deps.update.execute(name, sections);
+      if (!result.ok) {
+        logToolCall(
+          'update_project',
+          `拒绝（${result.code}）name="${name.trim()}"`,
+          Date.now() - start,
+        );
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall(
+        'update_project',
+        `成功 name="${result.name}" 更新段=[${result.updated.join('、')}] 模板=${result.resolvedTemplate}`,
+        Date.now() - start,
+      );
+      const sectionLines = result.project.sections.map((s) => {
+        const touched = result.updated.includes(s.name) ? '' : '（未动）';
+        const mark = s.hasValue() ? touched : '（空）';
+        return `- ${s.name}${mark}：${s.asText().replace(/\r?\n/g, ' / ') || '—'}`;
+      });
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: [
+              '项目更新成功。',
+              `- 文件路径：${result.location}`,
+              `- 项目名称：${result.name}`,
+              `- 本次更新段落：${result.updated.join('、')}`,
+              `- 校验所用模板：${result.resolvedTemplate}`,
+              '段落落盘情况：',
+              ...sectionLines,
+            ].join('\n'),
+          },
+        ],
+      };
     },
   );
 }

@@ -13,7 +13,8 @@ export type DomainErrorCode =
   | 'DATE_INVALID'
   | 'DATE_REVERSED'
   | 'SEARCH_PARAM_EMPTY'
-  | 'PROJECT_NOT_FOUND';
+  | 'PROJECT_NOT_FOUND'
+  | 'DIRECTORY_FORBIDDEN';
 
 export class DomainError extends Error {
   readonly code: DomainErrorCode;
@@ -38,6 +39,7 @@ export const DOMAIN_MESSAGES: Readonly<Record<DomainErrorCode, string>> = {
   DATE_REVERSED: '起始时间晚于截止时间',
   SEARCH_PARAM_EMPTY: '至少提供关键词或时间区间之一',
   PROJECT_NOT_FOUND: '项目不存在',
+  DIRECTORY_FORBIDDEN: '目标目录为只读，禁止此写入操作',
 };
 
 /**

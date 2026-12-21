@@ -44,7 +44,7 @@ export function createApp(deps: ServerDeps): Express {
 }
 
 async function handlePost(deps: ServerDeps, req: Request, res: Response): Promise<void> {
-  const server = new McpServer({ name: 'pkb-mcp', version: '0.2.0' });
+  const server = new McpServer({ name: 'pkb-mcp', version: '0.3.0' });
   registerTools(server, deps);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on('close', () => {

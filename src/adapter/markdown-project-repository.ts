@@ -77,7 +77,7 @@ export class MarkdownProjectRepository implements ProjectRepository {
       }
     }
     const { sections, legacyText } = parseBodySections(stripH1(body));
-    return Project.restore(ProjectName.trusted(name), sections, legacyText, createdAt);
+    return Project.restore(ProjectName.trusted(name), sections, legacyText, createdAt, front.template);
   }
 }
 
@@ -89,12 +89,15 @@ function parseNameFromFileName(file: string): string | undefined {
   return name === '' ? undefined : name;
 }
 
-function splitFrontmatter(text: string): { front: { name?: string; created?: string }; body: string } {
+function splitFrontmatter(text: string): {
+  front: { name?: string; created?: string; template?: string };
+  body: string;
+} {
   const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
   if (!m || !m[1]) {
     return { front: {}, body: text };
   }
-  const front: { name?: string; created?: string } = {};
+  const front: { name?: string; created?: string; template?: string } = {};
   for (const line of m[1].split(/\r?\n/)) {
     const kv = /^([A-Za-z_-]+)\s*:\s*(.*)$/.exec(line);
     if (kv && kv[1] && kv[2] !== undefined) {
@@ -104,6 +107,8 @@ function splitFrontmatter(text: string): { front: { name?: string; created?: str
         front.name = value;
       } else if (key === 'created') {
         front.created = value;
+      } else if (key === 'template') {
+        front.template = value === '' ? undefined : value;
       }
     }
   }
@@ -170,11 +175,17 @@ function renderMarkdown(project: Project): string {
     '---',
     `name: ${project.name.value}`,
     `created: ${project.createdAt.full()}`,
-    '---',
-    '',
-    `# ${project.name.value}`,
-    '',
   ];
+  // F-003 模板声明（BR-G-015/AC-008）：有声明必写；无声明（V1 未被更新过）不写，字段宽容缺失
+  if (project.templateRef) {
+    lines.push(`template: ${project.templateRef}`);
+  }
+  lines.push('---', '', `# ${project.name.value}`, '');
+  // legacyText 位于 H1 之后、段落之前（PRD-2026-004 BR-G-015 V1 向前兼容）：
+  // 解析器将「未进入任何 ## 段」的行归 legacy，两种形态（纯 legacy / legacy+段共存）均无歧义读回
+  if (project.legacyText.trim() !== '') {
+    lines.push(project.legacyText, '');
+  }
   for (const section of project.sections) {
     lines.push(`## ${section.name}`, '');
     if (section.type === 'list') {
@@ -189,9 +200,6 @@ function renderMarkdown(project: Project): string {
         lines.push(content, '');
       }
     }
-  }
-  if (project.legacyText.trim() !== '') {
-    lines.push(project.legacyText, '');
   }
   return lines.join('\n');
 }

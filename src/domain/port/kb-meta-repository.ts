@@ -22,6 +22,12 @@ export interface KbMetaRepository {
   /** 读当前生效模板（BR-006）。配置缺失或模板文件缺失 → undefined。 */
   readActiveTemplate(): Promise<ActiveTemplate | undefined>;
 
+  /**
+   * F-003 按声明读回：按模板文件名直读（文件自描述，BR-G-016）。
+   * 文件不存在或内容非法 → undefined（调用方执行退回链）。
+   */
+  readTemplateByName(file: string): Promise<ActiveTemplate | undefined>;
+
   /** E-10 提示用：当前生效模板文件预期路径（配置不可读时返回默认模板路径）。 */
   expectedActivePath(): Promise<string>;
 }

@@ -8,6 +8,7 @@ import { createApp } from '../../src/interfaces/mcp/server.ts';
 import { CreateProjectUseCase } from '../../src/application/create-project.ts';
 import { SearchProjectsUseCase } from '../../src/application/search-projects.ts';
 import { GetProjectUseCase } from '../../src/application/get-project.ts';
+import { UpdateProjectUseCase } from '../../src/application/update-project.ts';
 import { WriteQueue } from '../../src/application/write-queue.ts';
 import { MarkdownProjectRepository } from '../../src/adapter/markdown-project-repository.ts';
 import { KbMetaMarkdownRepository } from '../../src/adapter/kb-meta-markdown-repository.ts';
@@ -35,6 +36,7 @@ async function startServer(): Promise<Srv> {
     create: new CreateProjectUseCase(repo, meta, queue),
     search: new SearchProjectsUseCase(repo, meta, queue),
     get: new GetProjectUseCase(repo, meta, queue),
+    update: new UpdateProjectUseCase(repo, meta, queue),
     token: TOKEN,
   });
   const server = app.listen(0, '127.0.0.1');
@@ -378,4 +380,45 @@ describe('pkb-mcp V2 端到端（AC-001~017 全链路）', () => {
       await srv.close();
     }
   });
+
+  it('PRD-2026-004 AC-009/AC-015：create 写入模板声明 + update_project 部分更新链路', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      // AC-009：create 落盘文件 frontmatter 含 template 声明
+      const c = await rawCall(srv.url, TOKEN, 'create_project', {
+        name: '更新链路项目',
+        sections: { 项目背景: '初始背景' },
+      });
+      assert.equal(c.result?.isError, undefined, textOf(c));
+      const created = await readFile(join(srv.dir, '01_Projects', `更新链路项目_${today()}.md`), 'utf8');
+      assert.match(created, new RegExp(`^template: ${DEFAULT_TEMPLATE_FILE}$`, 'm'));
+
+      // AC-015：会话回写近期情况，其余段零变化
+      const u = await rawCall(srv.url, TOKEN, 'update_project', {
+        name: '更新链路项目',
+        sections: { 项目近期情况: ['004 编码完成'] },
+      });
+      assert.equal(u.result?.isError, undefined, textOf(u));
+      assert.match(textOf(u), /项目更新成功/);
+      assert.match(textOf(u), /本次更新段落：项目近期情况/);
+      const after = await readFile(join(srv.dir, '01_Projects', `更新链路项目_${today()}.md`), 'utf8');
+      assert.match(after, /初始背景/, '未提及段保持原样');
+      assert.match(after, /- 004 编码完成/);
+
+      // 更新不存在项目：工具层拒绝文案
+      const nf = await rawCall(srv.url, TOKEN, 'update_project', { name: '幽灵', sections: { 项目背景: 'x' } });
+      assert.equal(nf.result?.isError, true);
+      assert.match(textOf(nf), /项目不存在/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
 });
+
+function today(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}

@@ -1,6 +1,7 @@
 import { CreateProjectUseCase } from './application/create-project.ts';
 import { SearchProjectsUseCase } from './application/search-projects.ts';
 import { GetProjectUseCase } from './application/get-project.ts';
+import { UpdateProjectUseCase } from './application/update-project.ts';
 import { WriteQueue } from './application/write-queue.ts';
 import { MarkdownProjectRepository } from './adapter/markdown-project-repository.ts';
 import { KbMetaMarkdownRepository } from './adapter/kb-meta-markdown-repository.ts';
@@ -16,6 +17,7 @@ const app = createApp({
   create: new CreateProjectUseCase(repo, meta, queue),
   search: new SearchProjectsUseCase(repo, meta, queue),
   get: new GetProjectUseCase(repo, meta, queue),
+  update: new UpdateProjectUseCase(repo, meta, queue),
   token: config.token,
 });
 

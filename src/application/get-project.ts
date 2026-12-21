@@ -19,7 +19,9 @@ export interface GetOk {
   location: string;
   sections: GetSection[];
   legacyText: string;
-  /** T-8 降级提示：生效模板缺失时按文件实际段落返回，附提示行。 */
+  /** F-003：本次补齐实际采用的模板文件名（BR-G-016 退回链解析结果）。 */
+  template?: string;
+  /** T-8 降级提示：声明与生效模板均缺失时按文件实际段落返回，附提示行。 */
   degraded?: string;
 }
 
@@ -57,7 +59,6 @@ export class GetProjectUseCase {
 
     // 幂等自举经写队列（BR-009）；读路径本身不持锁
     await this.queue.run(() => this.meta.ensureReady());
-    const active = await this.meta.readActiveTemplate();
 
     const all = await this.repo.findAll();
     const hit = all.find((s) => s.project.name.equals(name));
@@ -65,17 +66,22 @@ export class GetProjectUseCase {
       return { ok: false, code: 'PROJECT_NOT_FOUND', message: '项目不存在' };
     }
 
+    // F-003/BR-G-016 按声明读回退回链：
+    // 文件声明模板 →（缺失/非法）当前生效模板 →（均缺失）按文件实际段落显示不补齐（T-8 宽容兑底）
+    const declared = hit.project.templateRef
+      ? await this.meta.readTemplateByName(hit.project.templateRef)
+      : undefined;
+    const active = await this.meta.readActiveTemplate();
+    const resolved = declared ?? active;
+
     let sections: GetSection[];
     let degraded: string | undefined;
-    if (active) {
-      const filled = fillByTemplate(
-        active.template,
-        hit.project.sections,
-      );
+    if (resolved) {
+      const filled = fillByTemplate(resolved.template, hit.project.sections);
       sections = filled.map((s) => ({ name: s.name, type: inferType(s), content: s.content }));
     } else {
-      // T-8：配置存在但模板文件被删——按文件实际段落返回，附降级提示
-      degraded = '生效模板文件缺失，以下为文件实际段落（无模板参照补齐）';
+      // T-8：声明与生效模板均缺失——按文件实际段落返回，附降级提示
+      degraded = '模板声明与生效模板均缺失，以下为文件实际段落（无模板参照补齐）';
       sections = hit.project.sections.map((s) => ({ name: s.name, type: inferType(s), content: s.content }));
     }
 
@@ -86,6 +92,7 @@ export class GetProjectUseCase {
       location: hit.location,
       sections,
       legacyText: hit.project.legacyText,
+      template: resolved?.file,
       degraded,
     };
   }

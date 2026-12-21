@@ -74,6 +74,28 @@ export class KbMetaMarkdownRepository implements KbMetaRepository {
     }
     return join(this.templatesDir, file);
   }
+
+  /** F-003 按声明读回（BR-G-016）：按模板文件名直读；文件不存在或内容非法 → undefined。 */
+  async readTemplateByName(file: string): Promise<ActiveTemplate | undefined> {
+    const trimmed = file.trim();
+    if (trimmed === '') {
+      return undefined;
+    }
+    const path = join(this.templatesDir, trimmed);
+    let templateText: string;
+    try {
+      templateText = await readFile(path, 'utf8');
+    } catch {
+      return undefined;
+    }
+    let template: TemplateDefinition;
+    try {
+      template = parseTemplateFile(templateText);
+    } catch {
+      return undefined; // 声明指向的文件内容非法（无合法段落定义）：视为非法声明
+    }
+    return { file: trimmed, template, path };
+  }
 }
 
 /** T-4：解析「当前生效模板：<文件名>」行（容错中英文冒号与空白）；未找到 → undefined。 */
