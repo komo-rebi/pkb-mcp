@@ -1,10 +1,10 @@
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { CreatedAt } from '../domain/created-at.ts';
 import { Project } from '../domain/project.ts';
 import { ProjectName } from '../domain/project-name.ts';
 import { SectionContent } from '../domain/section-content.ts';
-import type { ProjectRepository, StoredProject } from '../domain/port/project-repository.ts';
+import type { ManagedDir, ProjectRepository, StoredProject } from '../domain/port/project-repository.ts';
 import type { SectionType } from '../domain/template.ts';
 
 const DATE_SUFFIX = /_(\d{4}-\d{2}-\d{2})$/;
@@ -19,9 +19,11 @@ const DATE_SUFFIX = /_(\d{4}-\d{2}-\d{2})$/;
  */
 export class MarkdownProjectRepository implements ProjectRepository {
   private readonly dir: string;
+  private readonly archiveDir: string;
 
-  constructor(dir: string) {
+  constructor(dir: string, archiveDir: string) {
     this.dir = dir;
+    this.archiveDir = archiveDir;
   }
 
   /** E-05：目录不存在时自动创建（静默处理）。 */
@@ -29,19 +31,85 @@ export class MarkdownProjectRepository implements ProjectRepository {
     await mkdir(this.dir, { recursive: true });
   }
 
+  /** 归档区目录自举（PRD-2026-005 BR-G-019；同 99_Meta 模式）。 */
+  private async ensureArchiveDir(): Promise<void> {
+    await mkdir(this.archiveDir, { recursive: true });
+  }
+
+  /** 逻辑目录名 → 物理路径（生命周期操作挂载；未登记目标防御性拒绝）。 */
+  private resolveManaged(dir: ManagedDir): string {
+    if (dir === '01_Projects') {
+      return this.dir;
+    }
+    if (dir === '90_Archive') {
+      return this.archiveDir;
+    }
+    throw new Error(`未登记的受管目录：${dir}`);
+  }
+
   async findAll(): Promise<StoredProject[]> {
-    await this.ensureDir();
-    const entries = await readdir(this.dir);
+    return this.scan(this.dir);
+  }
+
+  async findAllArchived(): Promise<StoredProject[]> {
+    await this.ensureArchiveDir();
+    return this.scan(this.archiveDir);
+  }
+
+  private async scan(dir: string): Promise<StoredProject[]> {
+    await mkdir(dir, { recursive: true });
+    const entries = await readdir(dir);
     const files = entries.filter((f) => f.toLowerCase().endsWith('.md')).sort();
     const out: StoredProject[] = [];
     for (const file of files) {
-      const fullPath = join(this.dir, file);
+      const fullPath = join(dir, file);
       const project = await this.loadFile(file, fullPath);
       if (project) {
         out.push({ project, location: fullPath });
       }
     }
     return out;
+  }
+
+  /** BR-G-019：文件原样移动（内容零修改，同盘符 rename 原子）。 */
+  async move(location: string, targetDir: ManagedDir): Promise<string> {
+    const target = this.resolveManaged(targetDir);
+    await mkdir(target, { recursive: true });
+    const newPath = join(target, basename(location));
+    await rename(location, newPath);
+    return newPath;
+  }
+
+  /** BR-G-018：删除归档区文件（权限断言在应用层）。 */
+  async remove(location: string): Promise<void> {
+    await rm(location, { force: true });
+  }
+
+  /**
+   * F-004：frontmatter name 更新 + 文件按新名重命名一次完成（原子性：失败回退保持原状）。
+   * 顺序：新内容写 tmp → rename 到新路径 → 删旧文件；删旧失败则删新文件回退。
+   */
+  async rename(location: string, project: Project): Promise<string> {
+    const currentDir = location.slice(0, Math.max(location.lastIndexOf('/'), location.lastIndexOf('\\')));
+    const newPath = join(currentDir, `${project.name.value}_${project.createdAt.datePart()}.md`);
+    const tmpPath = `${newPath}.tmp`;
+    await writeFile(tmpPath, renderMarkdown(project), 'utf8');
+    try {
+      await rename(tmpPath, newPath);
+    } catch (e) {
+      await rm(tmpPath, { force: true });
+      throw e;
+    }
+    if (newPath !== location) {
+      try {
+        await unlink(location);
+      } catch (e) {
+        // 回退：删新文件，旧文件保持原状（部分完成态不可外泄）
+        await rm(newPath, { force: true });
+        throw e;
+      }
+    }
+    return newPath;
   }
 
   async save(project: Project): Promise<string> {

@@ -83,6 +83,14 @@ export class Project {
     return new Project(this.name, merged, this.legacyText, this.createdAt, ref);
   }
 
+  /**
+   * F-004 改名（PRD-2026-005）：不可变替换名称，段落/legacyText/createdAt/templateRef 全部原样保留
+   * （BR-G-017：改名不是新项目，created 不变）。文件重命名由仓储执行。
+   */
+  withName(newName: ProjectName): Project {
+    return new Project(newName, this.sections, this.legacyText, this.createdAt, this.templateRef);
+  }
+
   /** 拼合描述文本（重名拒绝展示 / 检索摘要兜底）：legacyText 在前，段落内容按顺序拼合。 */
   displayDescription(): string {
     const parts: string[] = [];

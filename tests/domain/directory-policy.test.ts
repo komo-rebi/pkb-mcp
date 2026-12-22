@@ -4,11 +4,10 @@ import { accessOf, assertWritable, DIRECTORY_POLICIES } from '../../src/domain/d
 import { DomainError } from '../../src/domain/errors.ts';
 
 describe('目录权限模型（PRD-2026-004 F-002 / AC-012 / AC-013）', () => {
-  it('挂载声明：01_Projects=可更新、99_Meta=只读、APPEND_ONLY 预留未挂载', () => {
+  it('挂载声明：01_Projects=可更新、90_Archive=APPEND_ONLY、99_Meta=只读（PRD-2026-005 挂载扩展）', () => {
     assert.equal(DIRECTORY_POLICIES['01_Projects'], 'UPDATE_ALLOWED');
+    assert.equal(DIRECTORY_POLICIES['90_Archive'], 'APPEND_ONLY');
     assert.equal(DIRECTORY_POLICIES['99_Meta'], 'READ_ONLY');
-    const mounted = Object.values(DIRECTORY_POLICIES);
-    assert.ok(!mounted.includes('APPEND_ONLY'), 'APPEND_ONLY 为预留档位，本期不得挂载');
   });
 
   it('UPDATE_ALLOWED：create 与 update 均放行', () => {
@@ -27,12 +26,33 @@ describe('目录权限模型（PRD-2026-004 F-002 / AC-012 / AC-013）', () => {
     );
   });
 
-  it('APPEND_ONLY 语义：允许新增、拒绝更新（预留档位语义自洽，虽本期无挂载）', () => {
-    // 直接验证档位语义函数（accessOf 对未挂载档位返回 undefined，此处经挂载表间接约束：
-    // 若未来挂载 APPEND_ONLY 目录，行为必须符合「只能新增」）
-    const allowsAppendOnlyCreate = DIRECTORY_POLICIES['01_Projects'] !== undefined;
-    assert.ok(allowsAppendOnlyCreate); // 前置：挂载表可达
+  it('APPEND_ONLY 语义（PRD-2026-005 BR-G-019）：移入/移出/删除允许，update/rename/create 落位拒绝', () => {
+    assert.doesNotThrow(() => assertWritable('90_Archive', 'move-in'));
+    assert.doesNotThrow(() => assertWritable('90_Archive', 'move-out'));
+    assert.doesNotThrow(() => assertWritable('90_Archive', 'delete'));
+    assert.throws(
+      () => assertWritable('90_Archive', 'update'),
+      (e: unknown) => e instanceof DomainError && e.code === 'DIRECTORY_FORBIDDEN',
+    );
+    assert.throws(
+      () => assertWritable('90_Archive', 'rename'),
+      (e: unknown) => e instanceof DomainError && e.code === 'DIRECTORY_FORBIDDEN',
+    );
+    assert.throws(
+      () => assertWritable('90_Archive', 'create'),
+      (e: unknown) => e instanceof DomainError && e.code === 'DIRECTORY_FORBIDDEN',
+    );
     assert.equal(accessOf('不存在的目录'), undefined);
+  });
+
+  it('UPDATE_ALLOWED 生命周期操作：move-in/move-out/rename 允许，delete 拒绝（两步制 BR-G-018）', () => {
+    assert.doesNotThrow(() => assertWritable('01_Projects', 'move-out'));
+    assert.doesNotThrow(() => assertWritable('01_Projects', 'move-in'));
+    assert.doesNotThrow(() => assertWritable('01_Projects', 'rename'));
+    assert.throws(
+      () => assertWritable('01_Projects', 'delete'),
+      (e: unknown) => e instanceof DomainError && e.code === 'DIRECTORY_FORBIDDEN',
+    );
   });
 
   it('未挂载目录：安全默认拒绝（DIRECTORY_FORBIDDEN）', () => {

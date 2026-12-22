@@ -1,4 +1,4 @@
-import { domainError } from './errors.ts';
+import { domainError, nameConflictMessage } from './errors.ts';
 
 /**
  * 项目名称值对象。
@@ -40,5 +40,23 @@ export class ProjectName {
   /** BR-001 口径：trim 后比较，英文不区分大小写。 */
   equals(other: ProjectName): boolean {
     return this.value.toLowerCase() === other.value.toLowerCase();
+  }
+
+  /**
+   * BR-G-017 名称全局唯一：活跃区 + 归档区合并视为唯一名称空间。
+   * 冲突 → NAME_CONFLICT，文案标注冲突区（EX-008）。
+   * 自身命中不算冲突（调用方排除自身，rename 场景）。
+   */
+  static assertGloballyUnique(
+    active: readonly ProjectName[],
+    archived: readonly ProjectName[],
+    candidate: ProjectName,
+  ): void {
+    if (active.some((n) => n.equals(candidate))) {
+      throw domainError('NAME_CONFLICT', nameConflictMessage('活跃区'));
+    }
+    if (archived.some((n) => n.equals(candidate))) {
+      throw domainError('NAME_CONFLICT', nameConflictMessage('归档区'));
+    }
   }
 }

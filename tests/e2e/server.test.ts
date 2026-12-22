@@ -9,6 +9,10 @@ import { CreateProjectUseCase } from '../../src/application/create-project.ts';
 import { SearchProjectsUseCase } from '../../src/application/search-projects.ts';
 import { GetProjectUseCase } from '../../src/application/get-project.ts';
 import { UpdateProjectUseCase } from '../../src/application/update-project.ts';
+import { ArchiveProjectUseCase } from '../../src/application/archive-project.ts';
+import { RestoreProjectUseCase } from '../../src/application/restore-project.ts';
+import { DeleteProjectUseCase } from '../../src/application/delete-project.ts';
+import { RenameProjectUseCase } from '../../src/application/rename-project.ts';
 import { WriteQueue } from '../../src/application/write-queue.ts';
 import { MarkdownProjectRepository } from '../../src/adapter/markdown-project-repository.ts';
 import { KbMetaMarkdownRepository } from '../../src/adapter/kb-meta-markdown-repository.ts';
@@ -28,8 +32,9 @@ interface Srv {
 async function startServer(): Promise<Srv> {
   const dir = await mkdtemp(join(tmpdir(), 'pkb-e2e-'));
   const projectsDir = join(dir, '01_Projects');
+  const archiveDir = join(dir, '90_Archive');
   const metaDir = join(dir, '99_Meta');
-  const repo = new MarkdownProjectRepository(projectsDir);
+  const repo = new MarkdownProjectRepository(projectsDir, archiveDir);
   const meta = new KbMetaMarkdownRepository(metaDir);
   const queue = new WriteQueue();
   const app = createApp({
@@ -37,6 +42,10 @@ async function startServer(): Promise<Srv> {
     search: new SearchProjectsUseCase(repo, meta, queue),
     get: new GetProjectUseCase(repo, meta, queue),
     update: new UpdateProjectUseCase(repo, meta, queue),
+    archive: new ArchiveProjectUseCase(repo, meta, queue),
+    restore: new RestoreProjectUseCase(repo, meta, queue),
+    del: new DeleteProjectUseCase(repo, meta, queue),
+    rename: new RenameProjectUseCase(repo, meta, queue),
     token: TOKEN,
   });
   const server = app.listen(0, '127.0.0.1');
@@ -422,3 +431,87 @@ function today(): string {
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
+
+describe('pkb-mcp 生命周期端到端（PRD-2026-005 AC-001~014 抽样）', () => {
+  it('S1 tools/list 八工具齐全 + delete 描述含确认红线（AC-012）', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      const { tools } = await client.listTools();
+      const names = tools.map((t) => t.name).sort();
+      assert.deepEqual(names, [
+        'archive_project',
+        'create_project',
+        'delete_project',
+        'get_project',
+        'rename_project',
+        'restore_project',
+        'search_projects',
+        'update_project',
+      ]);
+      const del = tools.find((t) => t.name === 'delete_project');
+      assert.ok(del, 'delete_project 注册');
+      assert.ok(del.description!.includes('不可逆'), '描述含不可逆（AC-012）');
+      assert.ok(del.description!.includes('调用前必须获得用户确认'), '描述含用户确认红线（AC-012）');
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('S2 生命周期全链路：create → archive → search 默认零命中 → get 归档标注 → restore → rename → delete 两步制（AC-001/002/003/005/007）', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      // create
+      const cr = await client.callTool({ name: 'create_project', arguments: { name: '链路项目', sections: { 项目背景: '链路测试背景' } } });
+      assert.equal((cr.content?.[0]?.text ?? '').includes('项目创建成功'), true);
+
+      // archive
+      const ar = await client.callTool({ name: 'archive_project', arguments: { name: '链路项目' } });
+      assert.equal((ar.content?.[0]?.text ?? '').includes('项目已归档'), true);
+
+      // search 默认零命中
+      const s1 = await client.callTool({ name: 'search_projects', arguments: { keyword: '链路项目' } });
+      assert.equal((s1.content?.[0]?.text ?? '').includes('未命中任何项目'), true);
+
+      // search includeArchived 命中带标注（AC-002）
+      const s2 = await client.callTool({ name: 'search_projects', arguments: { keyword: '链路项目', includeArchived: true } });
+      assert.equal((s2.content?.[0]?.text ?? '').includes('（已归档）'), true);
+
+      // get 归档命中带标注（AC-003）
+      const g = await client.callTool({ name: 'get_project', arguments: { name: '链路项目' } });
+      const gText = g.content?.[0]?.text ?? '';
+      assert.equal(gText.includes('（已归档）'), true);
+      assert.equal(gText.includes('restore_project 恢复'), true);
+
+      // restore
+      const rs = await client.callTool({ name: 'restore_project', arguments: { name: '链路项目' } });
+      assert.equal((rs.content?.[0]?.text ?? '').includes('项目已恢复到活跃区'), true);
+
+      // rename
+      const rn = await client.callTool({ name: 'rename_project', arguments: { name: '链路项目', newName: '链路项目改' } });
+      const rnText = rn.content?.[0]?.text ?? '';
+      assert.equal(rnText.includes('项目已重命名'), true);
+      assert.equal(rnText.includes('不会自动更新'), true);
+
+      // delete 两步制：活跃区直接删被拒
+      const d1 = await client.callTool({ name: 'delete_project', arguments: { name: '链路项目改', confirm: true } });
+      assert.equal((d1.content?.[0]?.text ?? '').includes('先归档'), true);
+      assert.equal(d1.isError, true);
+
+      // 归档后 confirm:false 被拒（AC-006；缺失参数由协议层拦截，应用层 CONFIRM_REQUIRED 路径在 application 测试覆盖）
+      await client.callTool({ name: 'archive_project', arguments: { name: '链路项目改' } });
+      const d2 = await client.callTool({ name: 'delete_project', arguments: { name: '链路项目改', confirm: false } });
+      assert.equal((d2.content?.[0]?.text ?? '').includes('confirm: true'), true);
+      assert.equal(d2.isError, true);
+
+      // confirm:true 删除成功（AC-005）
+      const d3 = await client.callTool({ name: 'delete_project', arguments: { name: '链路项目改', confirm: true } });
+      assert.equal((d3.content?.[0]?.text ?? '').includes('项目已彻底删除'), true);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+});

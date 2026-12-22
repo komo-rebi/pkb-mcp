@@ -14,7 +14,11 @@ export type DomainErrorCode =
   | 'DATE_REVERSED'
   | 'SEARCH_PARAM_EMPTY'
   | 'PROJECT_NOT_FOUND'
-  | 'DIRECTORY_FORBIDDEN';
+  | 'DIRECTORY_FORBIDDEN'
+  | 'NAME_CONFLICT'
+  | 'PROJECT_NOT_ACTIVE'
+  | 'CONFIRM_REQUIRED'
+  | 'NAME_UNCHANGED';
 
 export class DomainError extends Error {
   readonly code: DomainErrorCode;
@@ -26,8 +30,7 @@ export class DomainError extends Error {
   }
 }
 
-/** PRD 模块 11 异常文案（E-01/03/04/07~13 与 BR-003/007 对应；动态文案由 domain 规则函数拼接） */
-export const DOMAIN_MESSAGES: Readonly<Record<DomainErrorCode, string>> = {
+/** PRD 模块 11 异常文案（E-01/03/04/07~13 与 BR-003/007 对应；动态文案由 domain 规则函数拼接） */export const DOMAIN_MESSAGES: Readonly<Record<DomainErrorCode, string>> = {
   NAME_EMPTY: '项目名称不能为空',
   NAME_ILLEGAL: '项目名称含非法字符或超长',
   NAME_TOO_LONG: '项目名称含非法字符或超长',
@@ -38,6 +41,10 @@ export const DOMAIN_MESSAGES: Readonly<Record<DomainErrorCode, string>> = {
   DATE_INVALID: '时间格式应为 YYYY-MM-DD',
   DATE_REVERSED: '起始时间晚于截止时间',
   SEARCH_PARAM_EMPTY: '至少提供关键词或时间区间之一',
+  NAME_CONFLICT: '已存在同名项目',
+  PROJECT_NOT_ACTIVE: '项目不在活跃区',
+  CONFIRM_REQUIRED: '删除需显式确认（confirm: true）',
+  NAME_UNCHANGED: '新名称与当前名称相同',
   PROJECT_NOT_FOUND: '项目不存在',
   DIRECTORY_FORBIDDEN: '目标目录为只读，禁止此写入操作',
 };
@@ -49,3 +56,19 @@ export const DOMAIN_MESSAGES: Readonly<Record<DomainErrorCode, string>> = {
 export function domainError(code: DomainErrorCode, message?: string): DomainError {
   return new DomainError(code, message ?? DOMAIN_MESSAGES[code]);
 }
+
+/* ===== 生命周期动态文案（PRD-2026-005 EX-008~012，业务文案归 domain，由规则函数拼接） ===== */
+
+/** EX-008：重名冲突文案带冲突区标注。 */
+export function nameConflictMessage(zone: '活跃区' | '归档区'): string {
+  return `已存在同名项目（${zone}）`;
+}
+
+/** EX-010：删除活跃区项目文案。 */
+export const DELETE_ACTIVE_MESSAGE = '活跃区项目不可直接删除，请先归档';
+
+/** EX-012：改名目标在归档区文案。 */
+export const RENAME_ARCHIVED_MESSAGE = '归档区项目不可改名';
+
+/** 归档区未命中文案（restore/rename/delete 的定位失败，区别于活跃区口径的「项目不存在」）。 */
+export const ARCHIVED_MISS_MESSAGE = '项目不存在（归档区未命中）';

@@ -4,6 +4,10 @@ import type { CreateProjectUseCase } from '../../application/create-project.ts';
 import type { SearchProjectsUseCase } from '../../application/search-projects.ts';
 import type { GetProjectUseCase } from '../../application/get-project.ts';
 import type { UpdateProjectUseCase } from '../../application/update-project.ts';
+import type { ArchiveProjectUseCase } from '../../application/archive-project.ts';
+import type { RestoreProjectUseCase } from '../../application/restore-project.ts';
+import type { DeleteProjectUseCase } from '../../application/delete-project.ts';
+import type { RenameProjectUseCase } from '../../application/rename-project.ts';
 import { logToolCall } from '../../infra/logger.ts';
 
 export interface ToolDeps {
@@ -11,6 +15,10 @@ export interface ToolDeps {
   search: SearchProjectsUseCase;
   get: GetProjectUseCase;
   update: UpdateProjectUseCase;
+  archive: ArchiveProjectUseCase;
+  restore: RestoreProjectUseCase;
+  del: DeleteProjectUseCase;
+  rename: RenameProjectUseCase;
 }
 
 /** 入参清洗：仅保留值为字符串或字符串数组的键（sections 映射式入参，F-001）。 */
@@ -28,8 +36,8 @@ function sanitizeSections(raw: unknown): Record<string, unknown> {
 }
 
 /**
- * MCP 工具注册（F-001/F-002/F-003）：协议翻译层，只做入参转递、结果/文案包装，无业务判断。
- * 业务文案（成功摘要、E-07~E-13、重名信息）由应用层结果驱动。
+ * MCP 工具注册（001 F-001/F-002 + 004 F-001 + 005 F-001~F-004）：协议翻译层，
+ * 只做入参转递、结果/文案包装，无业务判断。业务文案（成功摘要、异常码文案）由应用层结果驱动。
  */
 export function registerTools(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
@@ -55,7 +63,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
       if (result.ok) {
         const summary = result.project.sections
           .filter((s) => s.hasValue())
-          .map((s) => `${s.name}(${s.type==='list'?'列表':'文本'})`)
+          .map((s) => `${s.name}(${s.type === 'list' ? '列表' : '文本'})`)
           .join('、');
         logToolCall(
           'create_project',
@@ -101,11 +109,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
           ],
         };
       }
-      logToolCall(
-        'create_project',
-        `拒绝（${result.code}）name="${name.trim()}"`,
-        Date.now() - start,
-      );
+      logToolCall('create_project', `拒绝（${result.code}）name="${name.trim()}"`, Date.now() - start);
       return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
     },
   );
@@ -120,6 +124,10 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
         keyword: z.string().describe('检索关键词（必填，非空）'),
         date_from: z.string().optional().describe('创建时间区间起点（可选，YYYY-MM-DD，含当天）'),
         date_to: z.string().optional().describe('创建时间区间终点（可选，YYYY-MM-DD，含当天）'),
+        includeArchived: z
+          .boolean()
+          .optional()
+          .describe('是否包含归档区项目（可选，默认 false=仅活跃区；true 时归档项在结果中标注「已归档」）'),
       },
     },
     async (args) => {
@@ -127,14 +135,15 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
       const keyword = typeof args.keyword === 'string' ? args.keyword : '';
       const from = typeof args.date_from === 'string' ? args.date_from : undefined;
       const to = typeof args.date_to === 'string' ? args.date_to : undefined;
-      const result = await deps.search.execute(keyword, from, to);
+      const includeArchived = args.includeArchived === true;
+      const result = await deps.search.execute(keyword, from, to, includeArchived);
       if (!result.ok) {
         logToolCall('search_projects', `拒绝（${result.code}）`, Date.now() - start);
         return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
       }
       logToolCall(
         'search_projects',
-        `keyword="${keyword.trim()}" range=[${from ?? ''}~${to ?? ''}] 命中=${result.hits.length}`,
+        `keyword="${keyword.trim()}" range=[${from ?? ''}~${to ?? ''}] archived=${includeArchived} 命中=${result.hits.length}`,
         Date.now() - start,
       );
       if (result.hits.length === 0) {
@@ -143,7 +152,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
       const lines = [`命中 ${result.hits.length} 个项目：`];
       for (const [i, hit] of result.hits.entries()) {
         lines.push(
-          `${i + 1}. ${hit.name}`,
+          `${i + 1}. ${hit.name}${hit.archived ? '（已归档）' : ''}`,
           `   创建时间：${hit.createdAt}`,
           `   文件路径：${hit.location}`,
         );
@@ -188,12 +197,15 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
       });
       const textLines = [
         '项目详情：',
-        `- 项目名称：${result.name}`,
+        `- 项目名称：${result.name}${result.archived ? '（已归档）' : ''}`,
         `- 创建时间：${result.createdAt}`,
         `- 文件路径：${result.location}`,
         '',
         ...sectionLines,
       ];
+      if (result.archived) {
+        textLines.push('', '提示：该项目位于归档区（90_Archive），已退出默认检索；可 restore_project 恢复。');
+      }
       if (result.legacyText.trim() !== '') {
         textLines.push('', `旧格式自由文本（legacyText）：${result.legacyText}`);
       }
@@ -225,11 +237,7 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
       const sections = sanitizeSections(args.sections);
       const result = await deps.update.execute(name, sections);
       if (!result.ok) {
-        logToolCall(
-          'update_project',
-          `拒绝（${result.code}）name="${name.trim()}"`,
-          Date.now() - start,
-        );
+        logToolCall('update_project', `拒绝（${result.code}）name="${name.trim()}"`, Date.now() - start);
         return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
       }
       logToolCall(
@@ -254,6 +262,161 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
               `- 校验所用模板：${result.resolvedTemplate}`,
               '段落落盘情况：',
               ...sectionLines,
+            ].join('\n'),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerTool(
+    'archive_project',
+    {
+      title: '归档项目笔记',
+      description:
+        '把活跃区（01_Projects）项目移动到归档区（90_Archive，APPEND_ONLY）：文件原样保留、内容零修改，此后该项目退出默认检索（search 需 includeArchived 才可见）。可 restore_project 恢复。',
+      inputSchema: {
+        name: z.string().describe('项目名称（必填，须为活跃区项目）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const result = await deps.archive.execute(name);
+      if (!result.ok) {
+        logToolCall('archive_project', `拒绝（${result.code}）name="${name.trim()}"`, Date.now() - start);
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall('archive_project', `成功 name="${result.name}"`, Date.now() - start);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: [
+              '项目已归档。',
+              `- 文件路径：${result.location}`,
+              `- 项目名称：${result.name}`,
+              '- 该项目已退出默认检索（search 传 includeArchived: true 可查到，get 可带标注访问）。',
+              '- 如误归档：restore_project 可恢复到活跃区。',
+            ].join('\n'),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerTool(
+    'restore_project',
+    {
+      title: '恢复归档项目',
+      description:
+        '把归档区（90_Archive）项目移回活跃区（01_Projects）：文件原样保留，恢复默认检索命中。用于误归档纠错。',
+      inputSchema: {
+        name: z.string().describe('项目名称（必填，须为归档区项目）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const result = await deps.restore.execute(name);
+      if (!result.ok) {
+        logToolCall('restore_project', `拒绝（${result.code}）name="${name.trim()}"`, Date.now() - start);
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall('restore_project', `成功 name="${result.name}"`, Date.now() - start);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: [
+              '项目已恢复到活跃区。',
+              `- 文件路径：${result.location}`,
+              `- 项目名称：${result.name}`,
+              '- 检索命中已恢复（search 默认可见）。',
+            ].join('\n'),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerTool(
+    'delete_project',
+    {
+      title: '删除归档项目（不可逆）',
+      description:
+        '彻底删除归档区（90_Archive）项目文件，不可逆；调用前必须获得用户确认。两步制：活跃区项目不可直接删除（须先 archive_project 归档后再删）；confirm 参数必须为 true。',
+      inputSchema: {
+        name: z.string().describe('项目名称（必填，须为归档区项目）'),
+        confirm: z.boolean().describe('删除确认（必填，必须为 true；缺失或 false 会被拒绝）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const confirm = args.confirm === true;
+      const result = await deps.del.execute(name, confirm);
+      if (!result.ok) {
+        logToolCall(
+          'delete_project',
+          `拒绝（${result.code}）name="${name.trim()}" confirm=${confirm}`,
+          Date.now() - start,
+        );
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall('delete_project', `成功 name="${result.name}" 自=${result.removedFrom}`, Date.now() - start);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: [
+              '项目已彻底删除（不可逆）。',
+              `- 项目名称：${result.name}`,
+              `- 原位置：${result.removedFrom}`,
+            ].join('\n'),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerTool(
+    'rename_project',
+    {
+      title: '重命名项目',
+      description:
+        '原子变更活跃区项目名称（frontmatter name 与文件名同步更新，段落内容与创建时间不变）。名称全局唯一（活跃区+归档区），重名拒绝；归档区项目不可改名；旧名在其他文档中的引用不会自动更新。',
+      inputSchema: {
+        name: z.string().describe('当前项目名称（必填，须为活跃区项目）'),
+        newName: z
+          .string()
+          .describe('新名称（必填，≤100 字符，不含 \\ / : * ? " < > |；与两区既有项目重名会被拒绝）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const newName = typeof args.newName === 'string' ? args.newName : '';
+      const result = await deps.rename.execute(name, newName);
+      if (!result.ok) {
+        logToolCall(
+          'rename_project',
+          `拒绝（${result.code}）name="${name.trim()}" newName="${newName.trim()}"`,
+          Date.now() - start,
+        );
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall('rename_project', `成功 "${result.oldName}" → "${result.newName}"`, Date.now() - start);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: [
+              '项目已重命名。',
+              `- 旧名称：${result.oldName}`,
+              `- 新名称：${result.newName}`,
+              `- 文件路径：${result.location}`,
+              `- 提醒：${result.reminder}`,
             ].join('\n'),
           },
         ],

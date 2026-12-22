@@ -18,6 +18,8 @@ export interface SearchHit {
   sections: SectionSummary[];
   legacyText: string;
   location: string;
+  /** F-005：命中自归档区时为 true（默认检索仅活跃区，不出现本字段）。 */
+  archived?: boolean;
 }
 
 export interface SearchOk {
@@ -69,17 +71,21 @@ function summarize(s: StoredProject): { sections: SectionSummary[]; legacyText: 
  * 自举（BR-009，幂等入队）→ 关键词匹配 ∩ 创建时间过滤 → 全量返回不分页。
  */
 export class SearchProjectsUseCase {
-  private readonly repo: { findAll(): Promise<StoredProject[]> };
+  private readonly repo: { findAll(): Promise<StoredProject[]>; findAllArchived(): Promise<StoredProject[]> };
   private readonly meta: KbMetaRepository;
   private readonly queue: WriteQueue;
 
-  constructor(repo: { findAll(): Promise<StoredProject[]> }, meta: KbMetaRepository, queue: WriteQueue) {
+  constructor(
+    repo: { findAll(): Promise<StoredProject[]>; findAllArchived(): Promise<StoredProject[]> },
+    meta: KbMetaRepository,
+    queue: WriteQueue,
+  ) {
     this.repo = repo;
     this.meta = meta;
     this.queue = queue;
   }
 
-  async execute(rawKeyword: string, rawFrom?: string, rawTo?: string): Promise<SearchResult> {
+  async execute(rawKeyword: string, rawFrom?: string, rawTo?: string, includeArchived?: boolean): Promise<SearchResult> {
     const keyword = rawKeyword.trim();
     const hasKeyword = keyword !== '';
     const hasTime = (rawFrom ?? '').trim() !== '' || (rawTo ?? '').trim() !== '';
@@ -99,20 +105,30 @@ export class SearchProjectsUseCase {
     // 幂等自举经写队列（BR-009）；读路径本身不持锁
     await this.queue.run(() => this.meta.ensureReady());
 
-    const all = await this.repo.findAll();
+    // F-005：默认仅活跃区；includeArchived=true 时归档区并入，归档项标 archived（排序同规则混排）
+    const active = await this.repo.findAll();
+    const archived = includeArchived === true ? await this.repo.findAllArchived() : [];
+    const all = [
+      ...active.map((s) => ({ ...s, archived: false as const })),
+      ...archived.map((s) => ({ ...s, archived: true as const })),
+    ];
     const hits = all
       .filter((s) => (hasKeyword ? matchesKeyword(s.project, keyword) : true))
       .filter((s) => withinRange(s.project, range))
-      .sort(byNewestFirst)
+      .sort((a, b) => byNewestFirst(a, b))
       .map((s) => {
         const sum = summarize(s);
-        return {
+        const hit: SearchHit = {
           name: s.project.name.value,
           createdAt: s.project.createdAt.full(),
           sections: sum.sections,
           legacyText: sum.legacyText,
           location: s.location,
         };
+        if (s.archived) {
+          hit.archived = true;
+        }
+        return hit;
       });
     return { ok: true, hits };
   }

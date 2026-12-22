@@ -23,6 +23,8 @@ export interface GetOk {
   template?: string;
   /** T-8 降级提示：声明与生效模板均缺失时按文件实际段落返回，附提示行。 */
   degraded?: string;
+  /** F-005：命中自归档区时为 true（活跃区命中不出现本字段）。 */
+  archived?: boolean;
 }
 
 export interface GetNotFound {
@@ -44,11 +46,15 @@ function inferType(section: SectionContent): SectionType {
  * 生效模板缺失时按文件实际段落返回并附降级提示（T-8，读路径尽力而为）。
  */
 export class GetProjectUseCase {
-  private readonly repo: { findAll(): Promise<StoredProject[]> };
+  private readonly repo: { findAll(): Promise<StoredProject[]>; findAllArchived(): Promise<StoredProject[]> };
   private readonly meta: KbMetaRepository;
   private readonly queue: WriteQueue;
 
-  constructor(repo: { findAll(): Promise<StoredProject[]> }, meta: KbMetaRepository, queue: WriteQueue) {
+  constructor(
+    repo: { findAll(): Promise<StoredProject[]>; findAllArchived(): Promise<StoredProject[]> },
+    meta: KbMetaRepository,
+    queue: WriteQueue,
+  ) {
     this.repo = repo;
     this.meta = meta;
     this.queue = queue;
@@ -60,8 +66,15 @@ export class GetProjectUseCase {
     // 幂等自举经写队列（BR-009）；读路径本身不持锁
     await this.queue.run(() => this.meta.ensureReady());
 
-    const all = await this.repo.findAll();
-    const hit = all.find((s) => s.project.name.equals(name));
+    // F-005：活跃区优先；未命中查归档区，归档命中带标注（防调用方误判不存在而重建同名项目）
+    const activeProjects = await this.repo.findAll();
+    let hit = activeProjects.find((s) => s.project.name.equals(name));
+    let archivedHit = false;
+    if (!hit) {
+      const archived = await this.repo.findAllArchived();
+      hit = archived.find((s) => s.project.name.equals(name));
+      archivedHit = hit !== undefined;
+    }
     if (!hit) {
       return { ok: false, code: 'PROJECT_NOT_FOUND', message: '项目不存在' };
     }
@@ -85,7 +98,7 @@ export class GetProjectUseCase {
       sections = hit.project.sections.map((s) => ({ name: s.name, type: inferType(s), content: s.content }));
     }
 
-    return {
+    const result: GetOk = {
       ok: true,
       name: hit.project.name.value,
       createdAt: hit.project.createdAt.full(),
@@ -95,5 +108,9 @@ export class GetProjectUseCase {
       template: resolved?.file,
       degraded,
     };
+    if (archivedHit) {
+      result.archived = true;
+    }
+    return result;
   }
 }
