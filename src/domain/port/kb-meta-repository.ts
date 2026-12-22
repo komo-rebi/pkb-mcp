@@ -10,6 +10,9 @@ export interface ActiveTemplate {
 /**
  * 知识库元数据端口（domain-model「知识库配置」的行为代码化）：
  * kb-config.md 指针读写 + 模板文件读取 + BR-009 幂等自举。adapter 满足。
+ * PRD-2026-003 双指针扩展（T-11）：「当前生效模板：」行为项目模板指针（不改名不迁移），
+ * 「当前生效任务模板：」行为任务模板指针；两指针同存 kb-config.md，任务行首锚定不同，
+ * 不被 V2 解析器命中（回滚安全）。
  */
 export interface KbMetaRepository {
   /**
@@ -30,4 +33,10 @@ export interface KbMetaRepository {
 
   /** E-10 提示用：当前生效模板文件预期路径（配置不可读时返回默认模板路径）。 */
   expectedActivePath(): Promise<string>;
+
+  /** 读当前生效任务模板（BR-016/T-11）。配置缺失、任务指针行缺失或任务模板文件缺失 → undefined。 */
+  readActiveTaskTemplate(): Promise<ActiveTemplate | undefined>;
+
+  /** E-10 提示用：当前生效任务模板文件预期路径（配置不可读/指针行缺失时返回默认任务模板路径）。 */
+  expectedTaskActivePath(): Promise<string>;
 }

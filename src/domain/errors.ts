@@ -18,7 +18,10 @@ export type DomainErrorCode =
   | 'NAME_CONFLICT'
   | 'PROJECT_NOT_ACTIVE'
   | 'CONFIRM_REQUIRED'
-  | 'NAME_UNCHANGED';
+  | 'NAME_UNCHANGED'
+  | 'TASK_NOT_FOUND'
+  | 'STATUS_INVALID'
+  | 'TRANSITION_ILLEGAL';
 
 export class DomainError extends Error {
   readonly code: DomainErrorCode;
@@ -47,6 +50,9 @@ export class DomainError extends Error {
   NAME_UNCHANGED: '新名称与当前名称相同',
   PROJECT_NOT_FOUND: '项目不存在',
   DIRECTORY_FORBIDDEN: '目标目录为只读，禁止此写入操作',
+  TASK_NOT_FOUND: '任务不存在',
+  STATUS_INVALID: '状态值应为：待办/进行中/已完成/已取消',
+  TRANSITION_ILLEGAL: '状态迁移不合法',
 };
 
 /**
@@ -72,3 +78,15 @@ export const RENAME_ARCHIVED_MESSAGE = '归档区项目不可改名';
 
 /** 归档区未命中文案（restore/rename/delete 的定位失败，区别于活跃区口径的「项目不存在」）。 */
 export const ARCHIVED_MISS_MESSAGE = '项目不存在（归档区未命中）';
+
+/* ===== 任务实体动态文案（PRD-2026-003 E-14/E-17，业务文案归 domain，由规则函数拼接） ===== */
+
+/** E-14：任务不存在文案（get_task/update_task_status 定位失败）。 */
+export function taskNotFoundMessage(name: string): string {
+  return `任务不存在：${name}`;
+}
+
+/** E-17：create_task 关联项目不存在文案（BR-015）。 */
+export function projectMissingMessage(name: string): string {
+  return `项目不存在：${name}，请先创建项目或去掉 project 参数`;
+}

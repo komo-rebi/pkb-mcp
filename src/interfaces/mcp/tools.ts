@@ -8,6 +8,10 @@ import type { ArchiveProjectUseCase } from '../../application/archive-project.ts
 import type { RestoreProjectUseCase } from '../../application/restore-project.ts';
 import type { DeleteProjectUseCase } from '../../application/delete-project.ts';
 import type { RenameProjectUseCase } from '../../application/rename-project.ts';
+import type { CreateTaskUseCase } from '../../application/create-task.ts';
+import type { SearchTaskUseCase } from '../../application/search-task.ts';
+import type { GetTaskUseCase } from '../../application/get-task.ts';
+import type { UpdateTaskStatusUseCase } from '../../application/update-task-status.ts';
 import { logToolCall } from '../../infra/logger.ts';
 
 export interface ToolDeps {
@@ -19,6 +23,10 @@ export interface ToolDeps {
   restore: RestoreProjectUseCase;
   del: DeleteProjectUseCase;
   rename: RenameProjectUseCase;
+  createTask: CreateTaskUseCase;
+  searchTask: SearchTaskUseCase;
+  getTask: GetTaskUseCase;
+  updateTaskStatus: UpdateTaskStatusUseCase;
 }
 
 /** 入参清洗：仅保留值为字符串或字符串数组的键（sections 映射式入参，F-001）。 */
@@ -417,6 +425,231 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
               `- 新名称：${result.newName}`,
               `- 文件路径：${result.location}`,
               `- 提醒：${result.reminder}`,
+            ].join('\n'),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerTool(
+    'create_task',
+    {
+      title: '创建任务笔记',
+      description:
+        '在个人知识库 02_Tasks/ 创建任务笔记（Obsidian Markdown，frontmatter 含 status/template/project）。任务名称在任务域唯一（与项目名称空间独立，允许与项目同名），可选归属项目；描述按当前生效任务模板落盘（未提供段落留空）。',
+      inputSchema: {
+        name: z.string().describe('任务名称（必填，≤100 字符，不含 \\ / : * ? " < > |；任务域内唯一）'),
+        project: z.string().optional().describe(
+          '所属项目名称（可选；须为已存在项目，否则拒绝；不传 = 独立任务）',
+        ),
+        sections: z
+          .record(z.string(), z.union([z.string(), z.array(z.string())]))
+          .optional()
+          .describe(
+            '任务描述段落（映射式，可选：键=段落名，值=文本；段落名须与当前生效任务模板匹配，默认四段=目标/当前进展/下一步/备注；可不传，全缺合法）',
+          ),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const project = typeof args.project === 'string' ? args.project : undefined;
+      const sections = sanitizeSections(args.sections);
+      const result = await deps.createTask.execute(name, sections, project);
+      if (result.ok) {
+        logToolCall(
+          'create_task',
+          `成功 name="${result.task.name.value}" project=${result.task.projectRef ?? '-'} 状态=${result.task.statusValue()}`,
+          Date.now() - start,
+        );
+        const sectionLines = result.task.sections.map((s) => {
+          const mark = s.hasValue() ? '' : '（空）';
+          return `- ${s.name}${mark}：${s.asText().replace(/\r?\n/g, ' / ') || '—'}`;
+        });
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: [
+                '任务创建成功。',
+                `- 文件路径：${result.location}`,
+                `- 任务名称：${result.task.name.value}`,
+                `- 初始状态：${result.task.statusValue()}`,
+                result.task.projectRef ? `- 所属项目：${result.task.projectRef}` : '- 所属项目：无（独立任务）',
+                '段落落盘情况：',
+                ...sectionLines,
+              ].join('\n'),
+            },
+          ],
+        };
+      }
+      if (result.code === 'DUPLICATE_NAME' && 'existing' in result) {
+        logToolCall('create_task', `拒绝（重名）name="${name.trim()}"`, Date.now() - start);
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: [
+                result.message,
+                '已有任务信息：',
+                `- 任务名称：${result.existing.name}`,
+                `- 当前状态：${result.existing.status}`,
+                `- 创建时间：${result.existing.createdAt}`,
+                `- 文件路径：${result.existing.location}`,
+              ].join('\n'),
+            },
+          ],
+        };
+      }
+      logToolCall('create_task', `拒绝（${result.code}）name="${name.trim()}"`, Date.now() - start);
+      return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+    },
+  );
+
+  server.registerTool(
+    'search_task',
+    {
+      title: '多维检索个人知识库任务',
+      description:
+        '按关键词/创建时间区间/状态/所属项目四维可选组合检索任务（至少一项），四维条件取交集。匹配范围=任务名称+段落内容（含列表段）+手建自由文本（子串包含，英文不区分大小写），按创建时间从新到旧排列。project 参数不做存在性校验（传不存在值返回空列表）。',
+      inputSchema: {
+        keyword: z.string().optional().describe('检索关键词（可选）'),
+        date_from: z.string().optional().describe('创建时间区间起点（可选，YYYY-MM-DD，含当天）'),
+        date_to: z.string().optional().describe('创建时间区间终点（可选，YYYY-MM-DD，含当天）'),
+        status: z
+          .string()
+          .optional()
+          .describe('任务状态过滤（可选，四态之一：待办/进行中/已完成/已取消）'),
+        project: z.string().optional().describe('所属项目名称过滤（可选，精确匹配；不做存在性校验）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const keyword = typeof args.keyword === 'string' ? args.keyword : undefined;
+      const from = typeof args.date_from === 'string' ? args.date_from : undefined;
+      const to = typeof args.date_to === 'string' ? args.date_to : undefined;
+      const status = typeof args.status === 'string' ? args.status : undefined;
+      const project = typeof args.project === 'string' ? args.project : undefined;
+      const result = await deps.searchTask.execute(keyword, from, to, status, project);
+      if (!result.ok) {
+        logToolCall('search_task', `拒绝（${result.code}）`, Date.now() - start);
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall(
+        'search_task',
+        `keyword="${(keyword ?? '').trim()}" range=[${from ?? ''}~${to ?? ''}] status=${status ?? '-'} project=${(project ?? '').trim() || '-'} 命中=${result.hits.length}`,
+        Date.now() - start,
+      );
+      if (result.hits.length === 0) {
+        return { content: [{ type: 'text' as const, text: '未命中任何任务（空列表）。' }] };
+      }
+      const lines = [`命中 ${result.hits.length} 个任务：`];
+      for (const [i, hit] of result.hits.entries()) {
+        lines.push(
+          `${i + 1}. ${hit.name}（状态：${hit.status}${hit.project ? `；所属项目：${hit.project}` : '；独立任务'}）`,
+          `   创建时间：${hit.createdAt}`,
+          `   文件路径：${hit.location}`,
+        );
+        for (const sec of hit.sections) {
+          if (sec.content !== '') {
+            lines.push(`   ${sec.name}：${sec.content}`);
+          }
+        }
+        if (hit.legacyText !== '') {
+          lines.push(`   描述（手建自由文本）：${hit.legacyText}`);
+        }
+      }
+      return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
+    },
+  );
+
+  server.registerTool(
+    'get_task',
+    {
+      title: '获取单个任务详情',
+      description:
+        '按任务名称获取单个任务详情：元信息（名称/状态/所属项目/创建时间/文件路径）+ 各段落结构化内容（按任务模板补齐，缺失段标注为空）。手建无 frontmatter 文件兼容（status 按「待办」兜底）。名称解析宽容口径：trim 后英文不区分大小写。',
+      inputSchema: {
+        name: z.string().describe('任务名称（必填）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const result = await deps.getTask.execute(name);
+      if (!result.ok) {
+        logToolCall('get_task', `未命中 name="${name.trim()}"`, Date.now() - start);
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall('get_task', `命中 name="${result.name}"`, Date.now() - start);
+      const sectionLines = result.sections.map((s) => {
+        const toText = (c: string | readonly string[]): string =>
+          typeof c === 'string' ? c : c.map((it) => `- ${it}`).join('\n   ');
+        const isEmpty = typeof s.content === 'string' ? s.content.trim() === '' : s.content.length === 0;
+        const mark = isEmpty ? '（空）' : '';
+        return `## ${s.name}${mark}\n   ${toText(s.content) || '—'}`;
+      });
+      const textLines = [
+        '任务详情：',
+        `- 任务名称：${result.name}`,
+        `- 当前状态：${result.status}`,
+        `- 所属项目：${result.project ?? '无（独立任务）'}`,
+        `- 创建时间：${result.createdAt}`,
+        `- 文件路径：${result.location}`,
+        '',
+        ...sectionLines,
+      ];
+      if (result.legacyText.trim() !== '') {
+        textLines.push('', `手建自由文本（legacyText）：${result.legacyText}`);
+      }
+      if (result.degraded) {
+        textLines.push('', `提示：${result.degraded}`);
+      }
+      return { content: [{ type: 'text' as const, text: textLines.join('\n') }] };
+    },
+  );
+
+  server.registerTool(
+    'update_task_status',
+    {
+      title: '任务状态流转',
+      description:
+        '按任务名称流转任务状态（frontmatter status 字段改写，其余内容不动）。迁移表：待办→进行中/已完成/已取消、进行中→已完成/已取消；已完成/已取消为终态不可再流转；非法迁移会被拒绝且文件不变。',
+      inputSchema: {
+        name: z.string().describe('任务名称（必填，须已存在）'),
+        status: z
+          .string()
+          .describe('目标状态（必填，四态之一：待办/进行中/已完成/已取消）'),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const status = typeof args.status === 'string' ? args.status : '';
+      const result = await deps.updateTaskStatus.execute(name, status);
+      if (!result.ok) {
+        logToolCall(
+          'update_task_status',
+          `拒绝（${result.code}）name="${name.trim()}" status="${status.trim()}"`,
+          Date.now() - start,
+        );
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall('update_task_status', `成功 name="${result.name}" → ${result.status}`, Date.now() - start);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: [
+              '任务状态已更新。',
+              `- 任务名称：${result.name}`,
+              `- 新状态：${result.status}`,
+              `- 文件路径：${result.location}`,
+              result.status === '已完成' || result.status === '已取消'
+                ? `- 提醒：${result.status}为终态，该任务不可再流转。`
+                : `- 提醒：可继续流转到 ${result.status === '待办' ? '进行中/已完成/已取消' : '已完成/已取消'}。`,
             ].join('\n'),
           },
         ],

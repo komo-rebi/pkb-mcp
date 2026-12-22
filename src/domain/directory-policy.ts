@@ -12,6 +12,7 @@ export type WriteOperation = 'create' | 'update' | 'move-in' | 'move-out' | 'del
 /** 受管目录 → 操作档位。挂载即架构声明：新增目录须在此显式登记。 */
 export const DIRECTORY_POLICIES: Readonly<Record<string, DirectoryAccess>> = {
   '01_Projects': 'UPDATE_ALLOWED',
+  '02_Tasks': 'UPDATE_ALLOWED', // PRD-2026-003 任务实体挂载（BR-G-013 回填：全局资产已确认，代码落位）
   '90_Archive': 'APPEND_ONLY',
   '99_Meta': 'READ_ONLY',
 };

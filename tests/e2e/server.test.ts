@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile, mkdir, readFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile, mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -13,10 +13,16 @@ import { ArchiveProjectUseCase } from '../../src/application/archive-project.ts'
 import { RestoreProjectUseCase } from '../../src/application/restore-project.ts';
 import { DeleteProjectUseCase } from '../../src/application/delete-project.ts';
 import { RenameProjectUseCase } from '../../src/application/rename-project.ts';
+import { CreateTaskUseCase } from '../../src/application/create-task.ts';
+import { SearchTaskUseCase } from '../../src/application/search-task.ts';
+import { GetTaskUseCase } from '../../src/application/get-task.ts';
+import { UpdateTaskStatusUseCase } from '../../src/application/update-task-status.ts';
 import { WriteQueue } from '../../src/application/write-queue.ts';
 import { MarkdownProjectRepository } from '../../src/adapter/markdown-project-repository.ts';
+import { MarkdownTaskRepository } from '../../src/adapter/markdown-task-repository.ts';
 import { KbMetaMarkdownRepository } from '../../src/adapter/kb-meta-markdown-repository.ts';
 import { DEFAULT_TEMPLATE_FILE } from '../../src/domain/default-template.ts';
+import { DEFAULT_TASK_TEMPLATE_FILE } from '../../src/domain/default-task-template.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
@@ -26,6 +32,7 @@ interface Srv {
   url: string;
   close: () => Promise<void>;
   dir: string;
+  tasksDir: string;
   metaDir: string;
 }
 
@@ -33,8 +40,10 @@ async function startServer(): Promise<Srv> {
   const dir = await mkdtemp(join(tmpdir(), 'pkb-e2e-'));
   const projectsDir = join(dir, '01_Projects');
   const archiveDir = join(dir, '90_Archive');
+  const tasksDir = join(dir, '02_Tasks');
   const metaDir = join(dir, '99_Meta');
   const repo = new MarkdownProjectRepository(projectsDir, archiveDir);
+  const taskRepo = new MarkdownTaskRepository(tasksDir);
   const meta = new KbMetaMarkdownRepository(metaDir);
   const queue = new WriteQueue();
   const app = createApp({
@@ -46,6 +55,10 @@ async function startServer(): Promise<Srv> {
     restore: new RestoreProjectUseCase(repo, meta, queue),
     del: new DeleteProjectUseCase(repo, meta, queue),
     rename: new RenameProjectUseCase(repo, meta, queue),
+    createTask: new CreateTaskUseCase(taskRepo, repo, meta, queue),
+    searchTask: new SearchTaskUseCase(taskRepo, meta, queue),
+    getTask: new GetTaskUseCase(taskRepo, meta, queue),
+    updateTaskStatus: new UpdateTaskStatusUseCase(taskRepo, queue),
     token: TOKEN,
   });
   const server = app.listen(0, '127.0.0.1');
@@ -54,6 +67,7 @@ async function startServer(): Promise<Srv> {
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     dir,
+    tasksDir,
     metaDir,
     close: async () => {
       server.close();
@@ -433,7 +447,7 @@ function today(): string {
 }
 
 describe('pkb-mcp 生命周期端到端（PRD-2026-005 AC-001~014 抽样）', () => {
-  it('S1 tools/list 八工具齐全 + delete 描述含确认红线（AC-012）', async () => {
+  it('S1 tools/list 十二工具齐全（005 八工具 + 003 任务四工具）+ delete 描述含确认红线（AC-012）', async () => {
     const srv = await startServer();
     const client = await connect(srv.url);
     try {
@@ -442,12 +456,16 @@ describe('pkb-mcp 生命周期端到端（PRD-2026-005 AC-001~014 抽样）', ()
       assert.deepEqual(names, [
         'archive_project',
         'create_project',
+        'create_task',
         'delete_project',
         'get_project',
+        'get_task',
         'rename_project',
         'restore_project',
         'search_projects',
+        'search_task',
         'update_project',
+        'update_task_status',
       ]);
       const del = tools.find((t) => t.name === 'delete_project');
       assert.ok(del, 'delete_project 注册');
@@ -509,6 +527,191 @@ describe('pkb-mcp 生命周期端到端（PRD-2026-005 AC-001~014 抽样）', ()
       // confirm:true 删除成功（AC-005）
       const d3 = await client.callTool({ name: 'delete_project', arguments: { name: '链路项目改', confirm: true } });
       assert.equal((d3.content?.[0]?.text ?? '').includes('项目已彻底删除'), true);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+});
+
+describe('pkb-mcp 任务实体端到端（PRD-2026-003 AC-001~021 抽样）', () => {
+  it('AC-001/007 全新部署：create_task 仅名称 → 02_Tasks 落盘 status=待办 + 双指针自举（含任务模板文件）', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      const r = await rawCall(srv.url, TOKEN, 'create_task', { name: '冒烟任务' });
+      assert.equal(r.result?.isError, undefined, `应成功：${textOf(r)}`);
+      const text = textOf(r);
+      assert.match(text, /任务创建成功/);
+      assert.match(text, /初始状态：待办/);
+      assert.match(text, /所属项目：无（独立任务）/);
+      const files = await readdir(srv.tasksDir);
+      assert.equal(files.length, 1);
+      const saved = await readFile(join(srv.tasksDir, files[0]!), 'utf8');
+      assert.match(saved, /^status: 待办$/m);
+      assert.match(saved, /^template: 任务模板-v1\.md$/m);
+      assert.match(saved, /^## 目标$/m);
+      assert.match(saved, /^## 备注$/m);
+      // 双指针自举（AC-007 全新部署）
+      const configText = await readFile(join(srv.metaDir, 'kb-config.md'), 'utf8');
+      assert.match(configText, /^当前生效任务模板：任务模板-v1\.md$/m);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('AC-002/003/004 create_task 带 project / 不存在项目 / 重名（trim 变体）', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      await rawCall(srv.url, TOKEN, 'create_project', { name: '宿主项目', sections: { 项目背景: 'x' } });
+      const ok = await rawCall(srv.url, TOKEN, 'create_task', { name: '挂靠任务', project: '宿主项目', sections: { 目标: 'x' } });
+      assert.equal(ok.result?.isError, undefined, textOf(ok));
+      assert.match(textOf(ok), /所属项目：宿主项目/);
+
+      const missing = await rawCall(srv.url, TOKEN, 'create_task', { name: '孤儿任务', project: '不存在项目' });
+      assert.equal(missing.result?.isError, true);
+      assert.match(textOf(missing), /项目不存在：不存在项目，请先创建项目或去掉 project 参数/);
+
+      const dup = await rawCall(srv.url, TOKEN, 'create_task', { name: '  挂靠任务 ' });
+      assert.equal(dup.result?.isError, true);
+      assert.match(textOf(dup), /已存在同名任务/);
+      assert.match(textOf(dup), /已有任务信息/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('AC-009/010/011/012/013 update_task_status：合法流转/直跳/终态拒绝/值域/不存在', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      await rawCall(srv.url, TOKEN, 'create_task', { name: '流转冒烟任务', sections: { 目标: 'x' } });
+
+      const inProgress = await rawCall(srv.url, TOKEN, 'update_task_status', { name: '流转冒烟任务', status: '进行中' });
+      assert.equal(inProgress.result?.isError, undefined, textOf(inProgress));
+      assert.match(textOf(inProgress), /新状态：进行中/);
+
+      const done = await rawCall(srv.url, TOKEN, 'update_task_status', { name: '流转冒烟任务', status: '已完成' });
+      assert.equal(done.result?.isError, undefined, textOf(done));
+
+      // 终态拒绝 + 文件不变
+      const file = join(srv.tasksDir, `流转冒烟任务_${today()}.md`);
+      const before = await readFile(file, 'utf8');
+      const illegal = await rawCall(srv.url, TOKEN, 'update_task_status', { name: '流转冒烟任务', status: '进行中' });
+      assert.equal(illegal.result?.isError, true);
+      assert.match(textOf(illegal), /当前状态为『已完成』，不允许流转到『进行中』/);
+      assert.equal(await readFile(file, 'utf8'), before, '非法迁移文件零变化');
+
+      const invalid = await rawCall(srv.url, TOKEN, 'update_task_status', { name: '流转冒烟任务', status: '挂起' });
+      assert.equal(invalid.result?.isError, true);
+      assert.match(textOf(invalid), /状态值应为：待办\/进行中\/已完成\/已取消/);
+
+      const notFound = await rawCall(srv.url, TOKEN, 'update_task_status', { name: '幽灵任务', status: '进行中' });
+      assert.equal(notFound.result?.isError, true);
+      assert.match(textOf(notFound), /任务不存在：幽灵任务/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('AC-014/015/016/017/018 search_task：状态过滤/项目过滤/四维交集/全空拒绝/非法时间', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      await rawCall(srv.url, TOKEN, 'create_project', { name: '检索宿主', sections: { 项目背景: 'x' } });
+      await rawCall(srv.url, TOKEN, 'create_task', { name: '待办任务', project: '检索宿主', sections: { 目标: '部署演练相关' } });
+      await rawCall(srv.url, TOKEN, 'create_task', { name: '进行中任务', project: '检索宿主', sections: { 当前进展: '部署演练中' } });
+      await rawCall(srv.url, TOKEN, 'update_task_status', { name: '进行中任务', status: '进行中' });
+      await rawCall(srv.url, TOKEN, 'create_task', { name: '独立任务', sections: { 备注: '与部署无关' } });
+
+      // AC-014 仅 status=待办
+      const byStatus = await rawCall(srv.url, TOKEN, 'search_task', { status: '待办' });
+      assert.equal(byStatus.result?.isError, undefined, textOf(byStatus));
+      assert.match(textOf(byStatus), /待办任务/);
+      assert.doesNotMatch(textOf(byStatus), /进行中任务/);
+
+      // AC-015 project 过滤 + 不存在项目空列表
+      const byProject = await rawCall(srv.url, TOKEN, 'search_task', { project: '检索宿主' });
+      assert.match(textOf(byProject), /待办任务/);
+      assert.match(textOf(byProject), /进行中任务/);
+      assert.doesNotMatch(textOf(byProject), /独立任务/);
+      const ghostProject = await rawCall(srv.url, TOKEN, 'search_task', { project: '不存在项目' });
+      assert.equal(ghostProject.result?.isError, undefined);
+      assert.match(textOf(ghostProject), /未命中任何任务/);
+
+      // AC-016 四维交集：关键词+状态+项目（时间维度由 application/adapter 层测试覆盖，此处三维全上验证交集）
+      const intersect = await rawCall(srv.url, TOKEN, 'search_task', { keyword: '部署', status: '进行中', project: '检索宿主' });
+      assert.match(textOf(intersect), /进行中任务/);
+      assert.doesNotMatch(textOf(intersect), /待办任务/, '待办任务同词命中但状态维不同');
+      assert.doesNotMatch(textOf(intersect), /独立任务/, '项目维不同');
+
+      // AC-017 全空
+      const empty = await rawCall(srv.url, TOKEN, 'search_task', {});
+      assert.equal(empty.result?.isError, true);
+      assert.match(textOf(empty), /至少提供关键词\/时间区间\/状态\/项目之一/);
+
+      // AC-018 非法时间格式
+      const badTime = await rawCall(srv.url, TOKEN, 'search_task', { keyword: 'x', date_from: '2026/01/01' });
+      assert.equal(badTime.result?.isError, true);
+      assert.match(textOf(badTime), /时间格式应为 YYYY-MM-DD/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('AC-019/020/021 get_task：命中结构化/手建文件待办兜底/不存在', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      await rawCall(srv.url, TOKEN, 'create_project', { name: '详情宿主', sections: { 项目背景: 'x' } });
+      await rawCall(srv.url, TOKEN, 'create_task', { name: '详情任务', project: '详情宿主', sections: { 目标: '按期上线' } });
+      const got = await rawCall(srv.url, TOKEN, 'get_task', { name: '详情任务' });
+      assert.equal(got.result?.isError, undefined, textOf(got));
+      const text = textOf(got);
+      assert.match(text, /当前状态：待办/);
+      assert.match(text, /所属项目：详情宿主/);
+      assert.match(text, /创建时间/);
+      assert.match(text, /## 目标/);
+      assert.match(text, /按期上线/);
+      assert.match(text, /## 下一步（空）/);
+
+      // AC-020 手建文件（无 frontmatter）
+      await mkdir(srv.tasksDir, { recursive: true });
+      await writeFile(join(srv.tasksDir, '手建任务_2026-01-02.md'), '# 手建任务\n\n手写待办正文\n', 'utf8');
+      const manual = await rawCall(srv.url, TOKEN, 'get_task', { name: '手建任务' });
+      assert.equal(manual.result?.isError, undefined, textOf(manual));
+      assert.match(textOf(manual), /当前状态：待办/);
+      assert.match(textOf(manual), /手写待办正文/);
+
+      // AC-021 不存在
+      const missing = await rawCall(srv.url, TOKEN, 'get_task', { name: '幽灵任务' });
+      assert.equal(missing.result?.isError, true);
+      assert.match(textOf(missing), /任务不存在：幽灵任务/);
+    } finally {
+      await client.close();
+      await srv.close();
+    }
+  });
+
+  it('并发 create_task 与 create_project 串行化（共用写队列，跨实体写互斥）', async () => {
+    const srv = await startServer();
+    const client = await connect(srv.url);
+    try {
+      const [t1, t2, p1] = await Promise.all([
+        rawCall(srv.url, TOKEN, 'create_task', { name: '并发任务', sections: { 目标: 'a' } }),
+        rawCall(srv.url, TOKEN, 'create_task', { name: '并发任务', sections: { 目标: 'b' } }),
+        rawCall(srv.url, TOKEN, 'create_project', { name: '并发项目', sections: { 项目背景: 'a' } }),
+      ]);
+      assert.equal(t1.result?.isError, undefined, textOf(t1));
+      assert.equal(t2.result?.isError, true, '并发同名任务应恰好成功一个');
+      assert.equal(p1.result?.isError, undefined, textOf(p1));
+      const files = await readdir(srv.tasksDir);
+      assert.equal(files.length, 1, '02_Tasks 仅落一个并发任务文件');
     } finally {
       await client.close();
       await srv.close();

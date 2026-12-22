@@ -3,16 +3,18 @@ import { basename, join } from 'node:path';
 import { CreatedAt } from '../domain/created-at.ts';
 import { Project } from '../domain/project.ts';
 import { ProjectName } from '../domain/project-name.ts';
-import { SectionContent } from '../domain/section-content.ts';
 import type { ManagedDir, ProjectRepository, StoredProject } from '../domain/port/project-repository.ts';
-import type { SectionType } from '../domain/template.ts';
-
-const DATE_SUFFIX = /_(\d{4}-\d{2}-\d{2})$/;
+import {
+  frontValue,
+  parseBodySections,
+  parseNameFromFileName,
+  splitFrontmatter,
+  stripH1,
+} from './markdown-note.ts';
 
 /**
  * Markdown 文件仓储（BR-002 命名 / BR-005 解析 / 原子写）。
- * 项目名称解析 = 文件名去 .md 后，末尾 _YYYY-MM-DD 后缀去掉；
- * 目录下全部 .md（含手动创建、无 frontmatter）均纳入检索与重名。
+ * 解析口径单一来源在共享模块 markdown-note.ts（PRD-2026-003 T-14 迁出，行为零变化）。
  *
  * V2 正文结构（T-1/T-2）：H1 名称 + `## 段落名` 分节（list 段为 "- " 行）；
  * 节外非空文本归 legacyText；无分节的 V1 旧文件整段正文归 legacyText（AC-014）。
@@ -135,7 +137,8 @@ export class MarkdownProjectRepository implements ProjectRepository {
     if (!name) {
       return undefined;
     }
-    let createdAt = front.created ? CreatedAt.parse(front.created) : undefined;
+    const created = frontValue(front, 'created');
+    let createdAt = created ? CreatedAt.parse(created) : undefined;
     if (!createdAt) {
       try {
         const st = await stat(fullPath);
@@ -145,97 +148,14 @@ export class MarkdownProjectRepository implements ProjectRepository {
       }
     }
     const { sections, legacyText } = parseBodySections(stripH1(body));
-    return Project.restore(ProjectName.trusted(name), sections, legacyText, createdAt, front.template);
+    return Project.restore(
+      ProjectName.trusted(name),
+      sections,
+      legacyText,
+      createdAt,
+      frontValue(front, 'template'),
+    );
   }
-}
-
-/** BR-005 文件名解析：去 .md、末尾 _YYYY-MM-DD 后缀去掉；空名视为不可识别（如 `.md`）。 */
-function parseNameFromFileName(file: string): string | undefined {
-  const base = file.replace(/\.md$/i, '').trim();
-  const stripped = DATE_SUFFIX.test(base) ? base.replace(DATE_SUFFIX, '') : base;
-  const name = stripped.trim();
-  return name === '' ? undefined : name;
-}
-
-function splitFrontmatter(text: string): {
-  front: { name?: string; created?: string; template?: string };
-  body: string;
-} {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
-  if (!m || !m[1]) {
-    return { front: {}, body: text };
-  }
-  const front: { name?: string; created?: string; template?: string } = {};
-  for (const line of m[1].split(/\r?\n/)) {
-    const kv = /^([A-Za-z_-]+)\s*:\s*(.*)$/.exec(line);
-    if (kv && kv[1] && kv[2] !== undefined) {
-      const key = kv[1].toLowerCase();
-      const value = kv[2].trim().replace(/^['"]|['"]$/g, '');
-      if (key === 'name') {
-        front.name = value;
-      } else if (key === 'created') {
-        front.created = value;
-      } else if (key === 'template') {
-        front.template = value === '' ? undefined : value;
-      }
-    }
-  }
-  const body = text.slice(m[0].length).trim();
-  return { front, body };
-}
-
-/** 剥掉首个 H1 行（那是项目名称，避免混入正文）。 */
-function stripH1(body: string): string {
-  const lines = body.split(/\r?\n/);
-  if (lines.length > 0 && /^#\s/.test(lines[0] ?? '')) {
-    return lines.slice(1).join('\n').trim();
-  }
-  return body;
-}
-
-/**
- * T-1/T-2 正文解析：按 `^## ` 分节；节内容首行以 "- " 开头 → list 段，否则 text 段；
- * 节外非空文本归 legacyText。无分节的 V1 旧文件 → 段落空 + 整段归 legacyText。
- */
-function parseBodySections(body: string): { sections: SectionContent[]; legacyText: string } {
-  const sections: SectionContent[] = [];
-  const legacyLines: string[] = [];
-  let current: { name: string; lines: string[] } | undefined;
-  for (const line of body.split(/\r?\n/)) {
-    const heading = /^##\s+(.+?)\s*$/.exec(line);
-    if (heading && heading[1]) {
-      if (current) {
-        sections.push(toSection(current.name, current.lines));
-      }
-      current = { name: heading[1].trim(), lines: [] };
-    } else if (current) {
-      current.lines.push(line);
-    } else if (line.trim() !== '') {
-      legacyLines.push(line);
-    }
-  }
-  if (current) {
-    sections.push(toSection(current.name, current.lines));
-  }
-  return { sections, legacyText: legacyLines.join('\n').trim() };
-}
-
-function toSection(name: string, lines: string[]): SectionContent {
-  const trimmed = lines.join('\n').trim();
-  const listItems = lines
-    .map((l) => /^-\s+(.*)$/.exec(l.trim()))
-    .filter((m): m is RegExpExecArray => m !== null && m[1] !== undefined)
-    .map((m) => (m[1] as string).trim())
-    .filter((it) => it !== '');
-  // 判定口径（tech-design T-2）：内容可全部解析为 "- " 行 → list 段；否则 text 段
-  const nonEmptyLines = lines.filter((l) => l.trim() !== '');
-  const isList =
-    nonEmptyLines.length > 0 &&
-    nonEmptyLines.every((l) => /^-\s+/.test(l.trim()) && listItems.includes(l.trim().replace(/^-\s+/, '').trim()));
-  if (isList && listItems.length > 0) {
-    return new SectionContent(name, 'list', listItems);
-  }
-  return new SectionContent(name, 'text', trimmed);
 }
 
 function renderMarkdown(project: Project): string {

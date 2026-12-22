@@ -6,6 +6,7 @@
   "private": true,
   "scripts": {
     "build": "tsc",
+    "typecheck": "tsc --noEmit",
     "dev": "node --experimental-strip-types src/main.ts",
     "start": "node dist/main.js",
     "test": "node --test --experimental-strip-types"
