@@ -9,6 +9,7 @@ import type { RestoreProjectUseCase } from '../../application/restore-project.ts
 import type { DeleteProjectUseCase } from '../../application/delete-project.ts';
 import type { RenameProjectUseCase } from '../../application/rename-project.ts';
 import type { CreateTaskUseCase } from '../../application/create-task.ts';
+import type { UpdateTaskUseCase } from '../../application/update-task.ts';
 import type { SearchTaskUseCase } from '../../application/search-task.ts';
 import type { GetTaskUseCase } from '../../application/get-task.ts';
 import type { UpdateTaskStatusUseCase } from '../../application/update-task-status.ts';
@@ -24,6 +25,7 @@ export interface ToolDeps {
   del: DeleteProjectUseCase;
   rename: RenameProjectUseCase;
   createTask: CreateTaskUseCase;
+  updateTask: UpdateTaskUseCase;
   searchTask: SearchTaskUseCase;
   getTask: GetTaskUseCase;
   updateTaskStatus: UpdateTaskStatusUseCase;
@@ -505,6 +507,60 @@ export function registerTools(server: McpServer, deps: ToolDeps): void {
       }
       logToolCall('create_task', `拒绝（${result.code}）name="${name.trim()}"`, Date.now() - start);
       return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+    },
+  );
+
+  server.registerTool(
+    'update_task',
+    {
+      title: '更新任务笔记段落',
+      description:
+        '按任务名称更新单个任务笔记的段落（部分更新语义：只提交要改的段，未提及的段保持原样；段落传空值=显式清空该段）。段落名须与该任务声明任务模板匹配（无声明时按当前生效任务模板）；任务状态流转请用 update_task_status，两个写入口不交叉；AI 写入知识库必须走本工具，禁止直接改文件。',
+      inputSchema: {
+        name: z.string().describe('任务名称（必填，须已存在）'),
+        sections: z
+          .record(z.string(), z.union([z.string(), z.array(z.string())]))
+          .describe(
+            '要更新的段落（映射式：键=段落名，值=文本或字符串列表；至少提交一段；段落传空字符串/空数组=清空该段；未提及的段保持不变）',
+          ),
+      },
+    },
+    async (args) => {
+      const start = Date.now();
+      const name = typeof args.name === 'string' ? args.name : '';
+      const sections = sanitizeSections(args.sections);
+      const result = await deps.updateTask.execute(name, sections);
+      if (!result.ok) {
+        logToolCall('update_task', `拒绝（${result.code}）name="${name.trim()}"`, Date.now() - start);
+        return { isError: true, content: [{ type: 'text' as const, text: result.message }] };
+      }
+      logToolCall(
+        'update_task',
+        `成功 name="${result.name}" 更新段=[${result.updated.join('、')}] 模板=${result.resolvedTemplate}`,
+        Date.now() - start,
+      );
+      const sectionLines = result.task.sections.map((s) => {
+        const touched = result.updated.includes(s.name) ? '' : '（未动）';
+        const mark = s.hasValue() ? touched : '（空）';
+        return `- ${s.name}${mark}：${s.asText().replace(/\r?\n/g, ' / ') || '—'}`;
+      });
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: [
+              '任务更新成功。',
+              `- 文件路径：${result.location}`,
+              `- 任务名称：${result.name}`,
+              `- 当前状态：${result.status}（未动，状态流转走 update_task_status）`,
+              `- 本次更新段落：${result.updated.join('、')}`,
+              `- 校验所用模板：${result.resolvedTemplate}`,
+              '段落落盘情况：',
+              ...sectionLines,
+            ].join('\n'),
+          },
+        ],
+      };
     },
   );
 

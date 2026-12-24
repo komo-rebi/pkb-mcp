@@ -8,6 +8,7 @@ import { RestoreProjectUseCase } from './application/restore-project.ts';
 import { DeleteProjectUseCase } from './application/delete-project.ts';
 import { RenameProjectUseCase } from './application/rename-project.ts';
 import { CreateTaskUseCase } from './application/create-task.ts';
+import { UpdateTaskUseCase } from './application/update-task.ts';
 import { SearchTaskUseCase } from './application/search-task.ts';
 import { GetTaskUseCase } from './application/get-task.ts';
 import { UpdateTaskStatusUseCase } from './application/update-task-status.ts';
@@ -39,6 +40,7 @@ const app = createApp({
   del: new DeleteProjectUseCase(repo, meta, queue),
   rename: new RenameProjectUseCase(repo, meta, queue),
   createTask: new CreateTaskUseCase(taskRepo, repo, meta, queue),
+  updateTask: new UpdateTaskUseCase(taskRepo, meta, queue),
   searchTask: new SearchTaskUseCase(taskRepo, meta, queue),
   getTask: new GetTaskUseCase(taskRepo, meta, queue),
   updateTaskStatus: new UpdateTaskStatusUseCase(taskRepo, queue),

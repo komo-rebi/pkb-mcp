@@ -465,6 +465,7 @@ describe('pkb-mcp 生命周期端到端（PRD-2026-005 AC-001~014 抽样）', ()
         'search_projects',
         'search_task',
         'update_project',
+        'update_task',
         'update_task_status',
       ]);
       const del = tools.find((t) => t.name === 'delete_project');

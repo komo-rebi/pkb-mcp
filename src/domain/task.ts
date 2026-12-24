@@ -86,6 +86,29 @@ export class Task {
     return new Task(this.name, next, this.sections, this.legacyText, this.createdAt, this.templateRef, this.projectRef);
   }
 
+  /**
+   * F-005 任务段落更新（BR-G-014 部分更新语义对称沿用 update_project）：
+   * 提供段覆盖、未提及段保持原样、段落传空值 = 显式清空；
+   * legacyText 原样保留；status/projectRef/createdAt 原样——状态流转走 update_task_status
+   * 专用工具，两个写入口不交叉（口径分离，段落更新不动状态）。
+   * 名称不变（文件名稳定，原地覆盖）；模板声明：已有声明保留，无声明（手建/旧文件首次
+   * 被更新）补写为校验所用任务模板文件名（AC-008 同口径）。段落校验由调用方完成
+   * （validateSections + 显式清空语义，不用 create 的全空判定）。
+   */
+  withUpdatedSections(
+    updated: readonly SectionContent[],
+    template: TemplateDefinition,
+    resolvedTemplateFile: string,
+  ): Task {
+    const byName = new Map(this.sections.map((s) => [s.name, s]));
+    for (const section of updated) {
+      byName.set(section.name, section);
+    }
+    const merged = fillByTemplate(template, [...byName.values()]);
+    const ref = this.templateRef ?? resolvedTemplateFile;
+    return new Task(this.name, this.status, merged, this.legacyText, this.createdAt, ref, this.projectRef);
+  }
+
   /** 状态字面值（检索/详情展示用）。 */
   statusValue(): TaskStatusValue {
     return this.status.value;
