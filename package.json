@@ -1,10 +1,26 @@
 {
   "name": "pkb-mcp",
   "version": "0.4.0",
-  "description": "个人知识库 MCP 服务：新建项目 + 关键词检索（PRD-2026-001/002）",
+  "description": "个人知识库（PKB）MCP 服务：12 工具——项目增删改查/归档/恢复/改名 + 任务创建/检索/状态流转，Obsidian Markdown 存储（PRD-2026-001~005）",
   "type": "module",
-  "private": true,
+  "license": "MIT",
+  "bin": {
+    "pkb-mcp": "bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "src/",
+    "config.example.json",
+    "README.md",
+    "LICENSE",
+    "tsconfig.json"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
+    "prepare": "tsc",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "dev": "node --experimental-strip-types src/main.ts",
